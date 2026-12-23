@@ -20,7 +20,7 @@ body:
     id: host
     attributes:
       label: Host OS and architecture
-      placeholder: "AlmaLinux 10 x86_64 / rootless podman version"
+      placeholder: "AlmaLinux 10 or Debian 13+ x86_64 / rootless podman version"
     validations:
       required: true
   - type: textarea

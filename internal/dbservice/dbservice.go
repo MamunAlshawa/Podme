@@ -29,7 +29,7 @@ var Shared = []string{MariaDB, Postgres, Mongo, Redis, Valkey, Meilisearch}
 // Images maps each shared service app to the image basenames it may run.
 var Images = map[string][]string{
 	MariaDB:     {"mariadb", "mariadb-server"},
-	Postgres:    {"postgres", "postgresql"},
+	Postgres:    {"postgres", "postgresql", "pgvector"},
 	Mongo:       {"mongo", "mongodb"},
 	Redis:       {"redis"},
 	Valkey:      {"valkey"},
@@ -45,7 +45,7 @@ var AuthSources = map[string]string{Mongo: "admin"}
 // the shared MariaDB service.
 var ServerImages = []string{
 	"mariadb", "mariadb-server", "mysql", "mysql-server", "percona-server",
-	"postgres", "postgresql", "mongo", "mongodb", "redis", "valkey",
+	"postgres", "postgresql", "pgvector", "mongo", "mongodb", "redis", "valkey",
 	"meilisearch",
 }
 

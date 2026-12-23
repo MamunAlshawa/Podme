@@ -115,7 +115,8 @@ var upgradeCmd = &cobra.Command{
 	Long: `Check GitHub for a newer Podme release and replace this binary in place.
 
 The binary must be writable by your user; install.sh puts it in ~/.local/bin.
-A running 'podmecli serve' keeps the old version until it is restarted.`,
+If the podmecli-serve user service is active, it is restarted automatically and
+the command waits for it to report the new version.`,
 	Example: `  podmecli upgrade --check
   podmecli upgrade`,
 	Args: cobra.NoArgs,
@@ -138,7 +139,18 @@ A running 'podmecli serve' keeps the old version until it is restarted.`,
 		if err := store.InstallRelease(cmd.Context(), release); err != nil {
 			return err
 		}
-		fmt.Printf("Updated to %s. Restart 'podmecli serve' if it is running.\n", release.Version)
+		restarted, err := store.RestartServeService(cmd.Context(), false)
+		if err != nil {
+			return fmt.Errorf("updated to %s, but %w", release.Version, err)
+		}
+		if restarted {
+			if err := store.WaitForServeVersion(cmd.Context(), release.Version); err != nil {
+				return fmt.Errorf("updated to %s, but %w", release.Version, err)
+			}
+			fmt.Printf("Updated to %s. Restarted podmecli-serve.\n", release.Version)
+			return nil
+		}
+		fmt.Printf("Updated to %s.\n", release.Version)
 		return nil
 	},
 }

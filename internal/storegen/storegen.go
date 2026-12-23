@@ -61,8 +61,36 @@ type App struct {
 	Command []string `yaml:"command"`
 	// Mounts declares host folders a user must supply for the app to be
 	// useful (media, books, downloads). Podme installs them as bind mounts.
-	Mounts  []MountPoint `yaml:"mounts"`
-	NoRoute bool         `yaml:"noRoute"`
+	Mounts []MountPoint `yaml:"mounts"`
+	// Helpers are internal containers that run in the app pod and are hidden
+	// from the store/UI. They have no route or published port of their own.
+	Helpers []Helper `yaml:"helpers"`
+	// PostgresExtensions are installed into the app's database by the shared
+	// postgres provisioner as the postgres superuser before the app starts.
+	PostgresExtensions []string `yaml:"postgresExtensions"`
+	// CustomEnv lets users add extra plain environment variables that are not
+	// part of the manifest Env map. Managed/secrets keys remain off limits.
+	CustomEnv bool `yaml:"customEnv"`
+	NoRoute   bool `yaml:"noRoute"`
+}
+
+// Helper is an internal compose service under the main app entry. It shares
+// the app pod's network namespace, so siblings use 127.0.0.1 to reach it.
+type Helper struct {
+	Name        string   `yaml:"name"`
+	Image       string   `yaml:"image"`
+	Tag         string   `yaml:"tag"`
+	Command     []string `yaml:"command"`
+	Init        bool     `yaml:"init"`
+	VolumePaths []string `yaml:"volumePaths"`
+}
+
+func (h Helper) imageRef() string {
+	return h.Image + ":" + h.Tag
+}
+
+func (h Helper) volumes() []string {
+	return h.VolumePaths
 }
 
 // MountPoint is one host-folder slot declared in the store manifest.
@@ -84,18 +112,20 @@ type EnvField struct {
 }
 
 type appJSON struct {
-	Version     string            `json:"Version"`
-	Description string            `json:"Description,omitempty"`
-	AppNotes    string            `json:"AppNotes,omitempty"`
-	NoRoute     bool              `json:"NoRoute,omitempty"`
-	Port        string            `json:"Port"`
-	Website     string            `json:"Website,omitempty"`
-	Upstream    string            `json:"Upstream"`
-	UpstreamTag string            `json:"UpstreamTag"`
-	Mounts      []MountPoint      `json:"Mounts,omitempty"`
-	EnvFields   []EnvField        `json:"EnvFields,omitempty"`
-	Requires    []string          `json:"Requires,omitempty"`
-	Env         map[string]string `json:"Env,omitempty"`
+	Version            string            `json:"Version"`
+	Description        string            `json:"Description,omitempty"`
+	AppNotes           string            `json:"AppNotes,omitempty"`
+	NoRoute            bool              `json:"NoRoute,omitempty"`
+	Port               string            `json:"Port"`
+	Website            string            `json:"Website,omitempty"`
+	Upstream           string            `json:"Upstream"`
+	UpstreamTag        string            `json:"UpstreamTag"`
+	Mounts             []MountPoint      `json:"Mounts,omitempty"`
+	EnvFields          []EnvField        `json:"EnvFields,omitempty"`
+	Requires           []string          `json:"Requires,omitempty"`
+	PostgresExtensions []string          `json:"PostgresExtensions,omitempty"`
+	CustomEnv          bool              `json:"CustomEnv,omitempty"`
+	Env                map[string]string `json:"Env,omitempty"`
 }
 
 // LoadManifest reads the catalogue.
@@ -172,13 +202,25 @@ func (a App) publishSpec() string {
 	return fmt.Sprintf("127.0.0.1:%d:%d", a.Port, a.ContainerPort)
 }
 
-func volumeName(appName, path string) string {
+func volumeSlug(path string) string {
 	slug := strings.Trim(strings.ReplaceAll(path, "/", "-"), "-")
 	slug = strings.TrimPrefix(slug, "data-")
 	if slug == "" {
 		slug = "data"
 	}
-	return "podme-" + appName + "-" + slug
+	return slug
+}
+
+func volumeName(appName, path string) string {
+	return "podme-" + appName + "-" + volumeSlug(path)
+}
+
+func helperVolumeName(appName, helperName, path string) string {
+	return "podme-" + appName + "-" + helperName + "-" + volumeSlug(path)
+}
+
+func helperContainerName(appName, helperName string) string {
+	return appName + "-" + helperName
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -234,18 +276,20 @@ func (a App) envFields() []EnvField {
 // Render returns the generated files for one app, keyed by relative path.
 func Render(m Manifest, a App, storeDir string) map[string][]byte {
 	meta, err := json.MarshalIndent(appJSON{
-		Version:     a.catalogVersion(),
-		Description: a.Description,
-		AppNotes:    readNotes(storeDir, a.Name),
-		NoRoute:     a.NoRoute,
-		Port:        fmt.Sprint(a.Port),
-		Website:     a.Website,
-		Upstream:    a.upstream(m),
-		UpstreamTag: a.imageRef(),
-		Mounts:      a.Mounts,
-		EnvFields:   a.envFields(),
-		Requires:    a.stackRequires(),
-		Env:         a.envValues(m),
+		Version:            a.catalogVersion(),
+		Description:        a.Description,
+		AppNotes:           readNotes(storeDir, a.Name),
+		NoRoute:            a.NoRoute,
+		Port:               fmt.Sprint(a.Port),
+		Website:            a.Website,
+		Upstream:           a.upstream(m),
+		UpstreamTag:        a.imageRef(),
+		Mounts:             a.Mounts,
+		EnvFields:          a.envFields(),
+		Requires:           a.stackRequires(),
+		PostgresExtensions: a.PostgresExtensions,
+		CustomEnv:          a.CustomEnv,
+		Env:                a.envValues(m),
 	}, "", "  ")
 	if err != nil {
 		panic(err)
@@ -277,9 +321,39 @@ func Render(m Manifest, a App, storeDir string) map[string][]byte {
 	for _, path := range a.volumes() {
 		fmt.Fprintf(&yamlBuf, "      - %s:%s\n", volumeName(a.Name, path), path)
 	}
+	for _, h := range a.Helpers {
+		fmt.Fprintf(&yamlBuf, "  %s:\n", h.Name)
+		fmt.Fprintf(&yamlBuf, "    image: %s\n", h.imageRef())
+		fmt.Fprintf(&yamlBuf, "    container_name: %s\n", helperContainerName(a.Name, h.Name))
+		yamlBuf.WriteString("    restart: unless-stopped\n")
+		if h.Init {
+			yamlBuf.WriteString("    init: true\n")
+		}
+		yamlBuf.WriteString("    environment:\n")
+		yamlBuf.WriteString("      PUID: ${PUID}\n")
+		yamlBuf.WriteString("      PGID: ${PGID}\n")
+		yamlBuf.WriteString("      TZ: ${TZ}\n")
+		if len(h.Command) > 0 {
+			yamlBuf.WriteString("    command:\n")
+			for _, arg := range h.Command {
+				fmt.Fprintf(&yamlBuf, "      - %q\n", arg)
+			}
+		}
+		if len(h.volumes()) > 0 {
+			yamlBuf.WriteString("    volumes:\n")
+			for _, path := range h.volumes() {
+				fmt.Fprintf(&yamlBuf, "      - %s:%s\n", helperVolumeName(a.Name, h.Name, path), path)
+			}
+		}
+	}
 	yamlBuf.WriteString("volumes:\n")
 	for _, path := range a.volumes() {
 		fmt.Fprintf(&yamlBuf, "  %s:\n", volumeName(a.Name, path))
+	}
+	for _, h := range a.Helpers {
+		for _, path := range h.volumes() {
+			fmt.Fprintf(&yamlBuf, "  %s:\n", helperVolumeName(a.Name, h.Name, path))
+		}
 	}
 
 	return map[string][]byte{

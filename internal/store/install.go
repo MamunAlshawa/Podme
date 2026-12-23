@@ -158,11 +158,11 @@ func prepareAppConfig(app string, meta AppMeta, opts InstallOptions, domain stri
 		}
 	}
 	if len(opts.Env) > 0 {
-		if len(meta.EnvFields) > 0 {
-			if err := validateOptionalEnv(app, meta, opts.Env); err != nil {
+		if len(meta.EnvFields) > 0 || meta.CustomEnv {
+			if err := validateEditableEnv(app, meta, opts.Env); err != nil {
 				return err
 			}
-			if err := saveOptionalEnvUnlocked(app, meta, opts.Env); err != nil {
+			if err := saveEditableEnvUnlocked(app, meta, opts.Env); err != nil {
 				return err
 			}
 		} else if err := saveAppEnvUnlocked(app, opts.Env); err != nil {
@@ -285,6 +285,10 @@ func renderApp(app, domain string) (renderedApp, error) {
 	content, err = injectMounts(content, cfg.Mounts)
 	if err != nil {
 		return renderedApp{}, fmt.Errorf("applying host folders: %w", err)
+	}
+	content, err = injectEnv(content, app, meta, cfg)
+	if err != nil {
+		return renderedApp{}, fmt.Errorf("applying custom env: %w", err)
 	}
 
 	hostNetwork := composeUsesHostNetwork(content)

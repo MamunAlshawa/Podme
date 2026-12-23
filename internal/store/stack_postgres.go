@@ -3,9 +3,13 @@ package store
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var postgresExtensionName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // postgresDSN is the postgres:// URL form of an app's credentials.
 func postgresDSN(c stackCreds) string {
@@ -64,12 +68,49 @@ func provisionPostgres(ctx context.Context, app string, c stackCreds) error {
 	if err != nil {
 		return fmt.Errorf("checking the database for %s: %w", app, err)
 	}
-	if strings.TrimSpace(string(out)) == "1" {
-		return nil
+	if strings.TrimSpace(string(out)) != "1" {
+		dbSQL := fmt.Sprintf(`CREATE DATABASE "%s" OWNER "%s"`, c.database, c.user)
+		if _, err := postgresPSQL(ctx, "postgres", dbSQL, false); err != nil {
+			return fmt.Errorf("creating the database for %s: %w", app, err)
+		}
 	}
-	dbSQL := fmt.Sprintf(`CREATE DATABASE "%s" OWNER "%s"`, c.database, c.user)
-	if _, err := postgresPSQL(ctx, "postgres", dbSQL, false); err != nil {
-		return fmt.Errorf("creating the database for %s: %w", app, err)
+	return provisionPostgresExtensions(ctx, app, c.database)
+}
+
+// provisionPostgresExtensions installs or upgrades the extensions declared by
+// an app in its own database as the postgres superuser. The app role stays
+// restricted; Immich's migrations skip create-if-exists when they already
+// exist and only need to use them.
+func provisionPostgresExtensions(ctx context.Context, app, database string) error {
+	storeDir, err := GetStoreDir()
+	if err != nil {
+		return err
+	}
+	meta := ReadAppMeta(filepath.Join(storeDir, app))
+	for _, ext := range meta.PostgresExtensions {
+		if !postgresExtensionName.MatchString(ext) {
+			return fmt.Errorf("invalid postgres extension name %q for %s", ext, app)
+		}
+		out, err := postgresPSQL(ctx, database,
+			fmt.Sprintf("SELECT COALESCE(installed_version, ''), default_version FROM pg_available_extensions WHERE name = '%s'", ext), true)
+		if err != nil {
+			return fmt.Errorf("checking postgres extension %s for %s: %w", ext, app, err)
+		}
+		fields := strings.Split(strings.TrimSpace(string(out)), "|")
+		if len(fields) != 2 {
+			return fmt.Errorf("postgres extension %s is not available for %s", ext, app)
+		}
+		installed, available := fields[0], fields[1]
+		switch {
+		case installed == "":
+			if _, err := postgresPSQL(ctx, database, fmt.Sprintf(`CREATE EXTENSION IF NOT EXISTS "%s" CASCADE`, ext), false); err != nil {
+				return fmt.Errorf("creating postgres extension %s for %s: %w", ext, app, err)
+			}
+		case installed != available:
+			if _, err := postgresPSQL(ctx, database, fmt.Sprintf(`ALTER EXTENSION "%s" UPDATE`, ext), false); err != nil {
+				return fmt.Errorf("updating postgres extension %s for %s: %w", ext, app, err)
+			}
+		}
 	}
 	return nil
 }

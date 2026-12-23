@@ -49,6 +49,11 @@ type AppMeta struct {
 	Mounts    []MountDecl    `json:"Mounts"`
 	EnvFields []EnvFieldDecl `json:"EnvFields,omitempty"`
 	Requires  []string       `json:"Requires,omitempty"`
+	// PostgresExtensions are installed into the app's database by the shared
+	// postgres provisioner as the postgres superuser.
+	PostgresExtensions []string `json:"PostgresExtensions,omitempty"`
+	// CustomEnv allows extra user-added plain environment variables.
+	CustomEnv bool `json:"CustomEnv,omitempty"`
 	// Env holds the ${VAR} values and @ tokens resolved at install.
 	Env map[string]string `json:"Env,omitempty"`
 }

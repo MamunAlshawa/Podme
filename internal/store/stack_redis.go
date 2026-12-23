@@ -79,6 +79,11 @@ func provisionRedis(ctx context.Context, app string, spec redisSpec, c stackCred
 	if _, err := redisCLI(ctx, spec, 30*time.Second, strings.NewReader(">"+c.password), []string{c.password}, args...); err != nil {
 		return fmt.Errorf("creating a %s user for %s: %w", spec.container, app, err)
 	}
+	// ACL users live in memory unless the service has an aclfile configured;
+	// save them so they survive a container restart.
+	if _, err := redisCLI(ctx, spec, 30*time.Second, nil, nil, "ACL", "SAVE"); err != nil {
+		return fmt.Errorf("saving %s ACLs for %s: %w", spec.container, app, err)
+	}
 	return nil
 }
 

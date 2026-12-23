@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Podme installer for AlmaLinux 10 (x86_64).
+# Podme installer for AlmaLinux 10 and Debian 13+ (x86_64).
 #
-# Installs the runtime packages with dnf, the latest podlet binary, and the
-# PodmeCLI release with its embedded web UI. It then configures the Caddy proxy
-# for your domain and uses firewalld to forward ports 80 and 443 to it.
+# Installs the runtime packages with dnf or apt, the latest podlet binary, and
+# the PodmeCLI release with its embedded web UI. It then configures the Caddy
+# proxy for your domain and uses firewalld to forward ports 80 and 443 to it.
 #
 # Usage:
 #   bash install.sh --domain example.com --timezone Europe/Istanbul
@@ -44,7 +44,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-Install Podme on AlmaLinux 10 (x86_64).
+Install Podme on AlmaLinux 10 or Debian 13+ (x86_64).
 
 Options:
   --domain <domain>        Domain for the apps (for example example.com)
@@ -55,7 +55,8 @@ Options:
   -h, --help               Show this help
 
 On first install the script prompts for the web UI password before the UI
-service starts. It needs sudo for dnf, /usr/local/bin, firewalld, and lingering.
+service starts. It needs sudo for packages, /usr/local/bin, firewalld, and
+lingering.
 EOF
 }
 
@@ -130,11 +131,33 @@ if [ ! -r /etc/os-release ]; then
 fi
 # shellcheck disable=SC1091
 . /etc/os-release
-[ "${ID:-}" = "almalinux" ] || die "unsupported system: ${PRETTY_NAME:-unknown}; only AlmaLinux 10 is supported"
-[ "${VERSION_ID%%.*}" = "10" ] || die "unsupported AlmaLinux version: ${VERSION_ID:-unknown}; only 10 is supported"
+PKG_FAMILY=""
+case "${ID:-}" in
+almalinux)
+  [ "${VERSION_ID%%.*}" = "10" ] || die "unsupported AlmaLinux version: ${VERSION_ID:-unknown}; only 10 is supported"
+  PKG_FAMILY=dnf
+  ;;
+debian)
+  debian_major="${VERSION_ID%%.*}"
+  case "$debian_major" in
+  '' | *[!0-9]*) die "unsupported Debian version: ${VERSION_ID:-unknown}; Debian 13 or newer is required" ;;
+  esac
+  [ "$debian_major" -ge 13 ] || die "unsupported Debian version: ${VERSION_ID:-unknown}; Debian 13 or newer is required"
+  PKG_FAMILY=apt
+  ;;
+*)
+  die "unsupported system: ${PRETTY_NAME:-unknown}; only AlmaLinux 10 and Debian 13+ are supported"
+  ;;
+esac
 [ "$(uname -m)" = "x86_64" ] || die "unsupported architecture: $(uname -m); only x86_64 is supported"
 
 install_deps() {
+  if [ "$PKG_FAMILY" = "apt" ]; then
+    info "Installing packages with apt"
+    sudo apt-get update
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y podman uidmap slirp4netns passt dbus-user-session git zstd unzip curl ca-certificates firewalld tar xz-utils
+    return
+  fi
   info "Installing packages with dnf"
   sudo dnf install -y podman git zstd unzip curl firewalld tar xz
 }
@@ -491,7 +514,11 @@ if [ "$ACTUAL_TLS" = "internal" ]; then
   echo
   info "TLS is internal: browsers warn until the local CA is trusted."
   echo "  $PODME_BIN tls ca --out podme-local-ca.crt"
-  echo "  sudo cp podme-local-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust"
+  if [ "$PKG_FAMILY" = "apt" ]; then
+    echo "  sudo cp podme-local-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates"
+  else
+    echo "  sudo cp podme-local-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust"
+  fi
 elif [ "$ACTUAL_TLS" = "acme" ]; then
   echo
   if ! getent hosts "$DOMAIN" >/dev/null 2>&1; then

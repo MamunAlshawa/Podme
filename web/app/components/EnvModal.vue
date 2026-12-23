@@ -13,13 +13,21 @@
     </template>
 
     <template #description>
-      Edit optional environment settings. Required and generated values are managed automatically.
+      Edit optional and custom environment settings. Managed secrets and generated values are automatic.
     </template>
 
     <template #body>
       <p v-if="loading" class="text-sm text-muted">Loading…</p>
-      <p v-else-if="!fields.length" class="text-sm text-muted">No optional environment settings for this app.</p>
-      <EnvFields v-else v-model="values" :fields="fields" />
+      <p v-else-if="!fields.length && !app?.customEnv" class="text-sm text-muted">
+        No editable environment settings for this app.
+      </p>
+      <EnvFields
+        v-else
+        v-model="values"
+        :fields="fields"
+        :allow-custom="app?.customEnv ?? false"
+        :busy="saving"
+      />
     </template>
 
     <template #footer>
@@ -34,7 +42,7 @@
         <UButton
           label="Save & apply"
           :loading="saving"
-          :disabled="!fields.length || loading"
+          :disabled="loading"
           @click="save"
         />
       </div>

@@ -150,14 +150,6 @@
               @click="upgrade"
             />
           </div>
-          <UAlert v-if="restartRequired" color="warning" variant="subtle" title="Restart podmecli serve">
-            <template #description>
-              <p>The new version is on disk; the running server keeps using the old one.</p>
-              <code class="mt-1 block rounded bg-elevated px-2 py-1 text-xs"
-                >systemctl --user restart podmecli-serve</code
-              >
-            </template>
-          </UAlert>
         </section>
 
         <USeparator />
@@ -271,7 +263,6 @@ const timezones = ref<string[]>([])
 const updates = ref<Update[]>([])
 const version = ref('')
 const latest = ref('')
-const restartRequired = ref(false)
 const importPath = ref('')
 const purgeArmed = ref(false)
 const purgeInput = ref('')
@@ -396,12 +387,42 @@ const checkVersion = () =>
     return res.updateAvailable ? 'Podme ' + res.latest + ' is available.' : 'Podme is up to date.'
   })
 
+async function waitForVersion(target: string) {
+  const deadline = Date.now() + 30000
+  let lastError: any
+  while (Date.now() < deadline) {
+    try {
+      const health = await api.health()
+      if (health.version === target) return
+      lastError = new Error(`podmecli-serve reports ${health.version}, waiting for ${target}`)
+    } catch (e) {
+      lastError = e
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  throw lastError ?? new Error('Timed out waiting for podmecli-serve to restart')
+}
+
 const upgrade = () =>
   run('upgrade', async () => {
-    const res = await api.upgradePodme()
+    const target = latest.value
+    let res
+    try {
+      res = await api.upgradePodme()
+    } catch (e) {
+      if (!target) throw e
+      await waitForVersion(target)
+      version.value = target
+      latest.value = ''
+      setTimeout(() => window.location.reload(), 600)
+      return 'Updated to ' + target + '.'
+    }
     latest.value = ''
     if (!res.updated) return 'Podme is already up to date.'
-    restartRequired.value = true
+    const next = res.to ?? target
+    if (next) await waitForVersion(next)
+    version.value = next || version.value
+    setTimeout(() => window.location.reload(), 600)
     return 'Updated to ' + res.to + '.'
   })
 

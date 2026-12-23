@@ -30,13 +30,16 @@ var setEnvSpecs []string
 
 var setEnvCmd = &cobra.Command{
 	Use:   "set-env <app>",
-	Short: "Update optional environment variables for an installed app",
-	Long: `Save optional environment variables for an installed app and restart it when
-active. Pass --env KEY=value once per variable; an empty value resets the
-variable to its default. Only variables declared as optional by the app are
-accepted.`,
-	Example: "  podmecli config set-env linkwarden --env ALLOW_PRIVATE_NETWORK_ACCESS=true",
-	Args:    cobra.ExactArgs(1),
+	Short: "Update editable environment variables for an installed app",
+	Long: `Save editable environment variables for an installed app and restart it when
+active. Pass --env KEY=value once per variable. An empty value resets a
+declared optional setting to its default, or removes a custom variable.
+Declared presets work on apps that expose them; apps with custom env support
+also accept new plain keys. Managed secrets, database settings and URLs cannot
+be edited.`,
+	Example: `  podmecli config set-env linkwarden --env ALLOW_PRIVATE_NETWORK_ACCESS=true
+  podmecli config set-env karakeep --env OPENAI_API_KEY=sk-...`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if len(setEnvSpecs) == 0 {
 			return fmt.Errorf("at least one --env KEY=value is required")
@@ -48,7 +51,27 @@ accepted.`,
 		if err := store.UpdateAppEnv(cmd.Context(), args[0], env); err != nil {
 			return err
 		}
-		fmt.Printf("%s optional environment updated.\n", args[0])
+		fmt.Printf("%s environment updated.\n", args[0])
+		return nil
+	},
+}
+
+var removeEnvCmd = &cobra.Command{
+	Use:   "remove-env <app> KEY...",
+	Short: "Remove custom env vars or reset optional settings",
+	Long: `Remove custom environment variables or reset declared optional settings to
+their defaults for an installed app, then restart it when active.`,
+	Example: "  podmecli config remove-env karakeep OPENAI_API_KEY",
+	Args:    cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env := make(map[string]string, len(args)-1)
+		for _, key := range args[1:] {
+			env[key] = ""
+		}
+		if err := store.UpdateAppEnv(cmd.Context(), args[0], env); err != nil {
+			return err
+		}
+		fmt.Printf("%s environment updated.\n", args[0])
 		return nil
 	},
 }
@@ -71,7 +94,7 @@ var showTimezoneCmd = &cobra.Command{
 var configCmd = &cobra.Command{
 	Use:   "config",
 	Short: "Manage podmecli configuration",
-	Long:  "View and update configuration: install domain, proxy bind address, TLS mode, public URL scheme, timezone, and optional app env values.",
+	Long:  "View and update configuration: install domain, proxy bind address, TLS mode, public URL scheme, timezone, and app env values.",
 }
 
 var setDomainCmd = &cobra.Command{

@@ -30,6 +30,7 @@ type appView struct {
 	URL          string `json:"url,omitempty"`
 	NoRoute      bool   `json:"noRoute,omitempty"`
 	HasEnvFields bool   `json:"hasEnvFields,omitempty"`
+	CustomEnv    bool   `json:"customEnv,omitempty"`
 	Error        string `json:"error,omitempty"`
 }
 
@@ -43,7 +44,8 @@ func view(id string, installed bool) appView {
 		Version:      meta.Version,
 		Port:         meta.Port,
 		NoRoute:      meta.NoRoute,
-		HasEnvFields: len(meta.EnvFields) > 0,
+		HasEnvFields: len(meta.EnvFields) > 0 || meta.CustomEnv,
+		CustomEnv:    meta.CustomEnv,
 		Installed:    installed,
 	}
 }

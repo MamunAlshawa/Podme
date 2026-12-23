@@ -16,7 +16,7 @@ func init() {
 	installCmd.Flags().StringVar(&installDomain, "domain", "", "Domain to use for the app (overrides config)")
 	installCmd.Flags().StringArrayVar(&installMounts, "mount", nil, "Bind a host folder: /host/folder when the app declares one, else /host/folder:/container/folder[:ro] (repeatable, replaces saved mounts)")
 	installCmd.Flags().BoolVar(&installClearMounts, "clear-mounts", false, "Remove all saved host folders for the app")
-	installCmd.Flags().StringArrayVar(&installEnv, "env", nil, "Override an app env var: KEY=value (repeatable)")
+	installCmd.Flags().StringArrayVar(&installEnv, "env", nil, "Set an app env var: KEY=value (repeatable)")
 	rootCmd.AddCommand(installCmd)
 
 	setupCmd.Flags().StringVar(&setupDomain, "domain", "", "Domain to use for installed apps (saved to config)")
@@ -71,8 +71,9 @@ func init() {
 	configCmd.AddCommand(setTimezoneCmd)
 	configCmd.AddCommand(showTimezoneCmd)
 	configCmd.AddCommand(setEnvCmd)
+	configCmd.AddCommand(removeEnvCmd)
 	configCmd.AddCommand(setPasswordCmd)
-	setEnvCmd.Flags().StringArrayVar(&setEnvSpecs, "env", nil, "Set an optional env var: KEY=value (repeatable)")
+	setEnvCmd.Flags().StringArrayVar(&setEnvSpecs, "env", nil, "Set an env var: KEY=value (repeatable)")
 	configCmd.AddCommand(showTLSCmd)
 	rootCmd.AddCommand(configCmd)
 

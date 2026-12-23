@@ -89,7 +89,11 @@ apps coming only from the official generated store.
   prerelease) release; GitHub's latest endpoint ignores prereleases.
 - `podmecli upgrade` replaces the running executable, so the installer puts it
   in `~/.local/bin` (user-writable). Do not move it to `/usr/local/bin` without
-  changing the update path; updating there needs root.
+  changing the update path; updating there needs root. It restarts an active
+  `podmecli-serve.service` and waits for `/api/health` to report the new
+  version; the web upgrade flushes its response, restarts the active service,
+  and the UI polls health until the new version then reloads. A missing or
+  inactive serve unit is skipped without a restart instruction.
 - There is no CI test suite or `LICENSE` file yet; the only workflow builds
   releases from tags.
 
@@ -182,14 +186,24 @@ apps coming only from the official generated store.
 - Optional user-editable env variables are declared in the manifest as
   `envFields:` and rendered into `podme-app.json` (`EnvFields`). Only plain
   defaults may be exposed there; generated, derived, stack, required and
-  internal values are never editable. The web install modal and the installed
-  app's Options modal render every field as a plain text input, and the CLI uses
-  `install --env KEY=value` plus `config set-env <app> --env KEY=value` (flags
-  only, no prompts). Updating optional env re-renders and restarts an installed
-  app without pulling images.
-- Sub-services of an app (such as `immich-machine-learning`) are internal
-  compose services under the main app entry, never separate store apps in the
-  CLI or UI, and the store must not carry duplicate app entries.
+  internal values are never editable. Apps with `customEnv: true` also accept
+  plain custom keys that are not in the manifest `Env` map; managed keys
+  (manifest `Env` values, including stack/generated/derived values, `PUID`,
+  `PGID`, `TZ`) and `__`-prefixed keys are rejected, and values must be
+  single-line. Custom values are saved in `config/apps/<app>.json` and
+  `injectEnv` merges them into every service in the rendered compose. The web
+  install and Options modals let users add, change and remove custom rows;
+  declared fields can be edited/reset. The CLI uses `install --env KEY=value`,
+  `config set-env <app> --env KEY=value` to add/change, and
+  `config remove-env <app> KEY...` to remove custom keys or reset declared
+  fields. Updating editable env re-renders and restarts an installed app
+  without pulling images.
+- Sub-services of an app (such as `immich-machine-learning` or
+  `karakeep-chrome`) are internal compose services declared in the manifest's
+  `helpers:` list (pinned image/tag, optional `command`, `init`, and
+  `volumePaths`) and rendered under the main app entry; they are never separate
+  store apps in the CLI or UI, have no route or published port, and the store
+  must not carry duplicate app entries.
 - Installing `mariadb`, or provisioning any app in it, drops the image's
   remote `root@%` account. Its port is reachable from every container on the
   host, and Podme only uses the socket-authenticated root inside the container
@@ -214,12 +228,14 @@ apps coming only from the official generated store.
   a shared data volume (`/var/lib/mysql`, `/var/lib/mariadb`,
   `/var/lib/postgresql`, `/var/lib/redis`, `/var/lib/valkey`, `/data/db`,
   `/meili_data`). The shared apps use pinned official images where LinuxServer
-  has none; `App.Command` renders compose `command:` (Redis/Valkey write a 0600
-  config file from the env password and exec the server on it so `--requirepass`
-  is not in argv), and `imageRef` accepts registry-qualified names such as
-  `docker.io/library/postgres`. Database apps get their own
-  `podme_<app>` database/user/password (or per-app Redis ACL user) inside the
-  one service. Meilisearch keeps one generated master key on its service config
+  has none; `App.Command` renders compose `command:` (Redis/Valkey seed the
+  default user password hash in an ACL file on `/data`, write a 0600 config
+  pointing at it and exec the server so secrets are not in argv), and
+  `imageRef` accepts registry-qualified names such as
+  `docker.io/library/postgres`. `provisionRedis` creates each app's ACL user and
+  runs `ACL SAVE`, so Redis/Valkey users survive restarts. Database apps get
+  their own `podme_<app>` database/user/password (or per-app Redis ACL user)
+  inside the one service. Meilisearch keeps one generated master key on its service config
   and shares it with authorized apps through `@stack:meilisearch.password`;
   there are no per-app Meilisearch accounts. `uninstall --all` matches only
   `podme-<app>` volumes, never a shared service volume.
@@ -236,20 +252,29 @@ apps coming only from the official generated store.
   in depth for older installs.
 - The stack provisioners are split by engine: `stack_mariadb.go` (root via
   local socket; remote `root@%` dropped), `stack_postgres.go` (`psql` over
-  container TCP with the saved `POSTGRES_PASSWORD`; role/database per app),
+  container TCP with the saved `POSTGRES_PASSWORD`; role/database per app, plus
+  `postgresExtensions` installed/upgraded as the postgres superuser in the app
+  database before start, so extensions needing superuser (`vector`,
+  `earthdistance`, ...) work while the app keeps its restricted role),
   `stack_mongo.go` (`mongosh` as `root` in `admin`; per-app user with dbOwner
   roles on the app db plus `_stat`/`_audit`/`_restore`, `authSource=admin`),
   `stack_redis.go` (`redis-cli`/`valkey-cli` with `REDISCLI_AUTH`; per-app ACL
   user with `~* &* +@all` because Redis 8 needs script/channel access), and
   `stack_meilisearch.go` (in-container health check plus the shared master key).
   Valkey's in-network port is 6379 (its store metadata port remains 6380 as an
-  app port identifier). Official
-  images are `docker.io/library/postgres:18.7-alpine`,
+  app port identifier). Official images are
+  `docker.io/pgvector/pgvector:0.8.7-pg18`,
   `docker.io/library/mongo:8.0.40-noble`,
   `docker.io/library/redis:8.8.6-alpine`, `docker.io/valkey/valkey:9.2.2-alpine`,
-  `docker.io/getmeili/meilisearch:v1.13.3`; MariaDB keeps the pinned
+  `docker.io/getmeili/meilisearch:v1.55.0`; MariaDB keeps the pinned
   LinuxServer image. Linkwarden is pinned `ghcr.io/linkwarden/linkwarden:v2.18.0`
   with official `AUTH_URL`/`AUTH_SECRET`, shared Postgres and shared Meilisearch.
+  Immich uses `ghcr.io/immich-app/immich-server:v4.0.1` with the hidden
+  `immich-machine-learning` helper, shared Postgres (pgvector extensions
+  provisioned as superuser) and shared Valkey, talking to the ML helper over
+  `127.0.0.1:3003`; Karakeep uses `ghcr.io/karakeep-app/karakeep:0.36.0` with
+  the hidden `karakeep-chrome` helper and shared Meilisearch, talking to Chrome
+  over `127.0.0.1:9222` and keeping its SQLite data in a Podme volume.
 - First-run setup that a web wizard would otherwise ask for lives in
   `internal/store/bootstrap.go` (`appBootstraps`), with per-app hooks in
   `bootstrap_nextcloud.go`, `bootstrap_projectsend.go` and
@@ -265,12 +290,16 @@ apps coming only from the official generated store.
   Caddy. Planka, NetBox, your_spotify,
   Manyfold and Unifi finish their DB setup from env/migrations on start.
 - Do not wire apps whose external DB is optional (SQLite default) or
-  embedded-only; the required-service wiring follows the official compose:
+  embedded-only to a shared database; a mandatory shared search/cache service
+  still follows the official compose. The required-service wiring follows it:
   projectsend→mariadb, planka→postgres, mastodon→postgres+redis,
   netbox→postgres+redis, unifi-network-application→mongo, your-spotify→mongo,
   manyfold→valkey (its mandatory Redis/Valkey; DB remains SQLite),
   linkwarden→postgres+meilisearch (its official compose includes Meilisearch),
-  plus existing bookstack/hedgedoc/kimai/lychee/nextcloud→mariadb. `phpmyadmin`
+  immich→postgres+valkey (with the ML helper and `postgresExtensions`),
+  karakeep→meilisearch (its official compose includes Meilisearch; DB remains
+  SQLite, with the Chrome helper), plus existing
+  bookstack/hedgedoc/kimai/lychee/nextcloud→mariadb. `phpmyadmin`
   is the web admin client wired to shared `mariadb`
   (`PMA_HOST`/`PMA_PORT` from the stack, login with its
   `DB_USERNAME`/`DB_PASSWORD` or another app's from the credentials dialog);
@@ -368,8 +397,8 @@ apps coming only from the official generated store.
 - One user, one Linux host. Rootless podman + `systemctl --user` only.
 - Apps come only from `PodmeOfficialRepository`.
 - `update` reports versions; it never upgrades apps. `upgrade` replaces the
-  podmecli binary from the latest GitHub release; neither touches installed
-  apps.
+  podmecli binary from the latest GitHub release and restarts an active
+  `podmecli-serve.service`; neither touches installed apps.
 - Privileged ports are never bound: Caddy listens on `<Bind>:1212`/`:1213`
   (`127.0.0.1` by default) and firewalld forwards 80/443 to it. TLS is always
   on and always Caddy's job (`acme` or `internal`).
@@ -381,10 +410,13 @@ apps coming only from the official generated store.
   `registerApp` writes `podme.network` and patches generated `.pod` units with
   `Network=podme.network`/`NetworkAlias=<service>` because Podlet's `--pod`
   network directives on containers do not attach the pod network namespace.
-- `install.sh` targets AlmaLinux 10 x86_64 only: dnf runtime packages, the
-  latest podlet release, the latest tagged `podmecli` release in
-  `~/.local/bin`, the initial web UI password prompt (`config set-password`)
-  before starting the `podmecli-serve` web UI service, linger, the Caddy proxy,
+- `install.sh` targets AlmaLinux 10 and Debian 13+ x86_64: dnf runtime
+  packages on AlmaLinux, or apt packages (`podman`, `uidmap`, `slirp4netns`,
+  `passt`, `dbus-user-session`, `git`, `zstd`, `unzip`, `curl`,
+  `ca-certificates`, `firewalld`, `tar`, `xz-utils`) on Debian; the latest
+  podlet release, the latest tagged `podmecli` release in `~/.local/bin`, the
+  initial web UI password prompt (`config set-password`) before starting the
+  `podmecli-serve` web UI service, linger, the Caddy proxy,
   and firewalld forwards 80→1212 and 443→1213. It adds permanent firewalld
   direct rules accepting `lo` and dropping incoming TCP to the legacy shared
   service ports `3306,5432,27017,6379,6380,7700` as defense in depth for older

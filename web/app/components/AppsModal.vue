@@ -72,7 +72,13 @@
             </div>
           </div>
 
-          <EnvFields v-if="envFields.length" v-model="envValues" :fields="envFields" />
+          <EnvFields
+            v-if="envFields.length || selected.customEnv"
+            v-model="envValues"
+            :fields="envFields"
+            :allow-custom="selected.customEnv ?? false"
+            :busy="!!installing"
+          />
         </div>
       </template>
 
@@ -280,14 +286,14 @@ async function installSelected() {
     .filter((slot) => slot.source.trim())
     .map((slot) => ({ source: slot.source.trim(), target: slot.target, readOnly: slot.readOnly }))
 
-  const env: Record<string, string> = {}
+  const env: Record<string, string> = { ...envValues.value }
   for (const field of envFields.value) {
-    env[field.key] = envValues.value[field.key] ?? field.value
+    if (!(field.key in env)) env[field.key] = field.value
   }
 
   installing.value = app.id
   try {
-    await api.install(app.id, mountList, envFields.value.length ? env : undefined)
+    await api.install(app.id, mountList, Object.keys(env).length ? env : undefined)
     toast.add({
       title: app.name + ' installed and started',
       description: 'It is now listed on the home page.',

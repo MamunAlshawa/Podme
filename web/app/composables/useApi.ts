@@ -11,6 +11,7 @@ export interface AppView {
   url?: string
   noRoute?: boolean
   hasEnvFields?: boolean
+  customEnv?: boolean
   error?: string
 }
 
@@ -19,6 +20,7 @@ export interface EnvField {
   label: string
   description?: string
   value: string
+  custom?: boolean
 }
 
 export interface Update {
@@ -37,7 +39,6 @@ export interface PodmeUpdateResult {
   version?: string
   from?: string
   to?: string
-  restartRequired?: boolean
 }
 
 export interface Mount {

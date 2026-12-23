@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/MamunAlshawa/PodmeCli/internal/dbservice"
@@ -12,8 +13,9 @@ import (
 )
 
 var (
-	appName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
-	envKey  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	appName       = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	envKey        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	extensionName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 )
 
 func validate(m Manifest) error {
@@ -46,6 +48,16 @@ func validate(m Manifest) error {
 		seenName[a.Name] = true
 		seenPort[a.Port] = a.Name
 		seenImage[a.imageRef()] = a.Name
+		if err := validateHelpers(a); err != nil {
+			return fmt.Errorf("%s: %w", a.Name, err)
+		}
+		for _, h := range a.Helpers {
+			ref := h.imageRef()
+			if seenImage[ref] != "" {
+				return fmt.Errorf("%s: helper image %s is already used by %s", a.Name, ref, seenImage[ref])
+			}
+			seenImage[ref] = a.Name
+		}
 		if err := validateMounts(a); err != nil {
 			return fmt.Errorf("%s: %w", a.Name, err)
 		}
@@ -54,6 +66,46 @@ func validate(m Manifest) error {
 		}
 	}
 	return validateEnv(m)
+}
+
+func registryQualified(image string) bool {
+	first, _, ok := strings.Cut(image, "/")
+	return ok && (strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost")
+}
+
+func validateHelpers(a App) error {
+	seen := map[string]bool{}
+	for _, h := range a.Helpers {
+		switch {
+		case !appName.MatchString(h.Name):
+			return fmt.Errorf("helper name %q must be lowercase letters, digits, and hyphens", h.Name)
+		case h.Name == a.Name:
+			return fmt.Errorf("helper name %q collides with the app name", h.Name)
+		case seen[h.Name]:
+			return fmt.Errorf("duplicate helper name %q", h.Name)
+		case h.Image == "":
+			return fmt.Errorf("helper %s has no image", h.Name)
+		case !registryQualified(h.Image):
+			return fmt.Errorf("helper %s image %s must be registry-qualified", h.Name, h.Image)
+		case h.Tag == "":
+			return fmt.Errorf("helper %s has no tag", h.Name)
+		case h.Tag == "latest":
+			return fmt.Errorf("helper %s image tag must be pinned, not latest", h.Name)
+		}
+		if dbservice.IsServerImage(imageBase(h.Image, h.Name)) {
+			return fmt.Errorf("helper %s must not run a database server image", h.Name)
+		}
+		for _, path := range h.volumes() {
+			if !strings.HasPrefix(path, "/") || path == "/" {
+				return fmt.Errorf("helper %s volume path %q must be an absolute container path", h.Name, path)
+			}
+			if dbservice.IsDataPath(path) {
+				return fmt.Errorf("helper %s must not declare a database data volume %s", h.Name, path)
+			}
+		}
+		seen[h.Name] = true
+	}
+	return nil
 }
 
 func validateEnvFields(a App) error {
@@ -138,14 +190,41 @@ func validateEnv(m Manifest) error {
 				return fmt.Errorf("%s: cannot depend on the %s shared service it is", a.Name, token.Service)
 			}
 		}
+		if err := validatePostgresExtensions(a); err != nil {
+			return err
+		}
 	}
 	return validateDatabaseServices(m)
 }
 
+func validatePostgresExtensions(a App) error {
+	if len(a.PostgresExtensions) == 0 {
+		return nil
+	}
+	if !slices.Contains(a.stackRequires(), dbservice.Postgres) {
+		return fmt.Errorf("%s: postgresExtensions requires a @stack:postgres env token", a.Name)
+	}
+	seen := map[string]bool{}
+	for _, ext := range a.PostgresExtensions {
+		if !extensionName.MatchString(ext) {
+			return fmt.Errorf("%s: invalid postgres extension name %q", a.Name, ext)
+		}
+		if seen[ext] {
+			return fmt.Errorf("%s: duplicate postgres extension %s", a.Name, ext)
+		}
+		seen[ext] = true
+	}
+	return nil
+}
+
 func imageBaseName(a App) string {
-	name := a.Image
+	return imageBase(a.Image, a.Name)
+}
+
+func imageBase(image, appName string) string {
+	name := image
 	if name == "" {
-		name = "linuxserver/" + a.Name
+		name = "linuxserver/" + appName
 	}
 	if i := strings.IndexAny(name, ":@"); i >= 0 {
 		name = name[:i]

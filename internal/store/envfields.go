@@ -3,16 +3,19 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// EnvFieldSlot is an optional app variable with its current effective value.
-// All values are plain text and editable by the user.
+// EnvFieldSlot is an editable app variable with its current effective value.
+// Declared fields are manifest presets; custom entries are user-added plain
+// variables for apps with CustomEnv.
 type EnvFieldSlot struct {
 	Key         string `json:"key"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 	Value       string `json:"value"`
+	Custom      bool   `json:"custom,omitempty"`
 }
 
 // AppEnvFields returns the optional variables declared by an app. Generated,
@@ -34,7 +37,9 @@ func AppEnvFields(app string) ([]EnvFieldSlot, error) {
 		return nil, appErr(app, err)
 	}
 	slots := make([]EnvFieldSlot, 0, len(meta.EnvFields))
+	seen := make(map[string]bool, len(meta.EnvFields))
 	for _, field := range meta.EnvFields {
+		seen[field.Key] = true
 		value := cfg.Env[field.Key]
 		if value == "" {
 			value = field.Default
@@ -42,6 +47,24 @@ func AppEnvFields(app string) ([]EnvFieldSlot, error) {
 		slots = append(slots, EnvFieldSlot{
 			Key: field.Key, Label: field.Label, Description: field.Description, Value: value,
 		})
+	}
+	if meta.CustomEnv {
+		custom := make([]string, 0, len(cfg.Env))
+		for key, value := range cfg.Env {
+			if strings.HasPrefix(key, internalEnvPrefix) || value == "" || seen[key] {
+				continue
+			}
+			if _, managed := meta.Env[key]; managed {
+				continue
+			}
+			custom = append(custom, key)
+		}
+		slices.Sort(custom)
+		for _, key := range custom {
+			slots = append(slots, EnvFieldSlot{
+				Key: key, Label: key, Description: "Custom environment variable", Value: cfg.Env[key], Custom: true,
+			})
+		}
 	}
 	return slots, nil
 }
@@ -54,29 +77,39 @@ func envFieldMap(meta AppMeta) map[string]EnvFieldDecl {
 	return out
 }
 
-// validateOptionalEnv rejects keys that are not declared optional fields on an
-// app that exposes envFields. Apps without fields keep their existing full
-// override behaviour.
-func validateOptionalEnv(app string, meta AppMeta, env map[string]string) error {
-	if len(meta.EnvFields) == 0 {
-		return nil
-	}
-	allowed := envFieldMap(meta)
+// validateEditableEnv checks declared optional fields plus, when enabled,
+// custom plain variables. Managed manifest keys and internal keys are never
+// editable.
+func validateEditableEnv(app string, meta AppMeta, env map[string]string) error {
+	fields := envFieldMap(meta)
 	for key, value := range env {
-		if _, ok := allowed[key]; !ok {
-			return invalid(fmt.Errorf("env %s is not an optional setting for %s", key, app))
+		if !envKeyPattern.MatchString(key) {
+			return invalid(fmt.Errorf("env key %q is not valid", key))
+		}
+		if strings.HasPrefix(key, internalEnvPrefix) {
+			return invalid(fmt.Errorf("env key %q is reserved", key))
 		}
 		if strings.ContainsAny(value, "\r\n\x00") {
 			return invalid(fmt.Errorf("env %s must be a single line of text", key))
+		}
+		if _, ok := fields[key]; ok {
+			continue
+		}
+		if !meta.CustomEnv {
+			return invalid(fmt.Errorf("env %s is not an optional setting for %s", key, app))
+		}
+		if _, managed := meta.Env[key]; managed {
+			return invalid(fmt.Errorf("env %s is managed by %s and cannot be edited", key, app))
 		}
 	}
 	return nil
 }
 
-// saveOptionalEnvUnlocked stores only declared optional fields. Generated and
-// stack values already in cfg.Env are preserved; an empty value (or the
-// manifest default) clears the override.
-func saveOptionalEnvUnlocked(app string, meta AppMeta, env map[string]string) error {
+// saveEditableEnvUnlocked stores declared optional fields and custom variables.
+// Generated and stack values already in cfg.Env are preserved; an empty value
+// (or the manifest default) clears a declared override, while an empty custom
+// value removes the custom key.
+func saveEditableEnvUnlocked(app string, meta AppMeta, env map[string]string) error {
 	if _, err := appConfigPath(app); err != nil {
 		return err
 	}
@@ -86,11 +119,12 @@ func saveOptionalEnvUnlocked(app string, meta AppMeta, env map[string]string) er
 	}
 	fields := envFieldMap(meta)
 	for key, value := range env {
-		field, ok := fields[key]
-		if !ok {
-			return invalid(fmt.Errorf("env %s is not an optional setting for %s", key, app))
-		}
-		if value == "" || value == field.Default {
+		if field, ok := fields[key]; ok {
+			if value == "" || value == field.Default {
+				delete(cfg.Env, key)
+				continue
+			}
+		} else if value == "" {
 			delete(cfg.Env, key)
 			continue
 		}
@@ -112,10 +146,10 @@ func UpdateAppEnv(ctx context.Context, app string, env map[string]string) error 
 	if err != nil {
 		return appErr(app, err)
 	}
-	if len(meta.EnvFields) == 0 {
-		return appErr(app, invalid(fmt.Errorf("has no optional env settings")))
+	if len(meta.EnvFields) == 0 && !meta.CustomEnv {
+		return appErr(app, invalid(fmt.Errorf("has no editable env settings")))
 	}
-	if err := validateOptionalEnv(app, meta, env); err != nil {
+	if err := validateEditableEnv(app, meta, env); err != nil {
 		return appErr(app, err)
 	}
 	installed, err := InstalledAppNames()
@@ -139,7 +173,7 @@ func UpdateAppEnv(ctx context.Context, app string, env map[string]string) error 
 	if err != nil {
 		return appErr(app, err)
 	}
-	err = saveOptionalEnvUnlocked(app, meta, env)
+	err = saveEditableEnvUnlocked(app, meta, env)
 	unlock()
 	if err != nil {
 		return appErr(app, err)
