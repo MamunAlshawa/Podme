@@ -3,7 +3,7 @@
     <UCard class="w-full max-w-sm">
       <template #header>
         <div class="flex items-center gap-2">
-          <UIcon name="i-lucide-box" class="size-6 text-primary" />
+          <img src="/logo.svg" alt="" class="size-8 rounded-md" width="32" height="32" />
           <span class="font-semibold">PodmeCli</span>
         </div>
       </template>

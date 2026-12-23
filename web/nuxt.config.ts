@@ -16,6 +16,7 @@ export default defineNuxtConfig({
   app: {
     head: {
       title: 'PodmeCli',
+      link: [{ rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
       meta: [{ name: 'viewport', content: 'width=device-width, initial-scale=1' }],
     },
   },

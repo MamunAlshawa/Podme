@@ -3,7 +3,7 @@
     <header class="border-b border-default">
       <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-4 py-3">
         <div class="flex items-center gap-2">
-          <UIcon name="i-lucide-box" class="size-6 text-primary" />
+          <img src="/logo.svg" alt="" class="size-7 rounded-md" width="28" height="28" />
           <span class="font-semibold">PodmeCli</span>
           <UBadge v-if="version" variant="subtle" color="neutral" size="sm">v{{ version }}</UBadge>
         </div>

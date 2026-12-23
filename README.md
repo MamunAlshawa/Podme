@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="Podme" width="520">
+</p>
+
 # PodmeCli
 
 > [!WARNING]
