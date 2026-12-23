@@ -1,0 +1,52 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - revive
+    - gosec
+    - dupl
+    - gocritic
+  settings:
+    dupl:
+      # Token count before a clone is reported. The default (150) is far above
+      # anything in this codebase; the point here is to catch near-identical
+      # helpers as they appear, not whole functions.
+      threshold: 40
+    revive:
+      rules:
+        - name: var-naming
+  exclusions:
+    rules:
+      # G204: child executables are fixed binaries (podman/zstd/git); arguments
+      # derive from the user's own store and backup data only.
+      - linters: [gosec]
+        text: "G204:"
+      # G304: file reads and writes target the user's own store and backup paths.
+      - linters: [gosec]
+        text: "G304:"
+      # G703: writes are derived from the user's own app names and CLI args.
+      - linters: [gosec]
+        text: "G703:"
+      # G702: taint analysis on the same fixed binaries as G204.
+      - linters: [gosec]
+        text: "G702:"
+      # G301, G306: store and caddy files are read by podman, git, and the
+      # caddy container, so 0644/0755 is intentional.
+      - linters: [gosec]
+        text: "G30[16]:"
+      # G107: icon URLs come from the trusted store manifest.
+      - linters: [gosec]
+        text: "G107:"
+      # Cobra setters and thin JSON handlers repeat by design; dupl is for
+      # accidental clones, not command scaffolding.
+      - linters: [dupl]
+        path: (^cmd/config\.go$|^internal/web/api\.go$)
+
+run:
+  timeout: 2m

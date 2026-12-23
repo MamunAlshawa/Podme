@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Validate tag matches VERSION
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="$(sed -n 's/^VERSION := "\(.*\)"$/\1/p' justfile)"
+          if [ -z "$version" ] || [ "$tag" != "v$version" ]; then
+            echo "tag ${tag} does not match justfile VERSION '${version}'"
+            exit 1
+          fi
+          if ! git tag --points-at HEAD | grep -Fxq "$tag"; then
+            echo "tag ${tag} does not point at the checked-out commit"
+            exit 1
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.60.0"
+      - name: Build release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          bash -n install.sh
+          just package
+          cd dist
+          sha256sum -c podme-linux-amd64.zip.sha256
+          unzip -p podme-linux-amd64.zip podmecli > /tmp/podmecli
+          chmod +x /tmp/podmecli
+          /tmp/podmecli version | head -n 1 | grep -Fx "PodmeCli ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            dist/podme-linux-amd64.zip
+            dist/podme-linux-amd64.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c podme-linux-amd64.zip.sha256)
+          check_remote_checksum() {
+            local dir
+            dir="$(mktemp -d)"
+            gh release download "$TAG" --repo "$REPO" --pattern podme-linux-amd64.zip.sha256 --dir "$dir" --clobber
+            cmp dist/podme-linux-amd64.zip.sha256 "$dir/podme-linux-amd64.zip.sha256"
+            rm -rf "$dir"
+          }
+          verify_asset_names() {
+            local assets
+            assets="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
+            for asset in podme-linux-amd64.zip podme-linux-amd64.zip.sha256; do
+              printf '%s\n' "$assets" | grep -qx "$asset" || { echo "release missing ${asset}"; exit 1; }
+            done
+          }
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)"
+            if [ "$is_draft" = "true" ]; then
+              for asset in podme-linux-amd64.zip podme-linux-amd64.zip.sha256; do
+                if gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' | grep -qx "$asset"; then
+                  continue
+                fi
+                gh release upload "$TAG" --repo "$REPO" "dist/${asset}"
+              done
+              verify_asset_names
+              gh release edit "$TAG" --repo "$REPO" --draft=false
+            else
+              verify_asset_names
+              check_remote_checksum
+            fi
+          else
+            # Alpha versions are still normal releases: /releases/latest ignores prereleases.
+            gh release create "$TAG" --repo "$REPO" \
+              dist/podme-linux-amd64.zip \
+              dist/podme-linux-amd64.zip.sha256 \
+              --draft \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+            verify_asset_names
+            gh release edit "$TAG" --repo "$REPO" --draft=false
+          fi

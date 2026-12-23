@@ -1,0 +1,80 @@
+name: Bug report
+description: Report a PodmeCli problem with reproduction steps and diagnostics.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve PodmeCli. Do not paste passwords, tokens,
+        private keys, app credentials or unredacted backups. Review your
+        diagnostic report before posting it.
+  - type: input
+    id: version
+    attributes:
+      label: PodmeCli version
+      description: Output of `podmecli version`
+      placeholder: "PodmeCli 0.0.30-alpha"
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host OS and architecture
+      placeholder: "AlmaLinux 10 x86_64 / rootless podman version"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact commands or UI actions in order.
+      placeholder: |
+        1. Run ...
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      placeholder: What should have happened?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the exact error message and any request ID shown.
+      placeholder: What happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Diagnostic report
+      description: |
+        Run `podmecli report --out podme-report.txt` and attach or paste it.
+        Remove any sensitive hostnames, paths or values before posting.
+      placeholder: Paste the report or attach podme-report.txt.
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        For `podmecli serve` problems, include output from
+        `journalctl --user-unit podmecli-serve -n 100 --no-pager`.
+      placeholder: Paste relevant log lines.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I reviewed the report and logs for secrets and private data.
+          required: true
+        - label: I searched existing issues before opening this report.
+          required: true

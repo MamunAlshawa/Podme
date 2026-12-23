@@ -1,0 +1,16 @@
+oldpodmeapi
+.kilo
+PodmeCli
+podmecli
+dist
+*.tar.zst
+AGENTS.md
+# Nuxt build output; only a .gitkeep is tracked so `go build` works without Bun.
+web/node_modules
+web/.nuxt
+web/.output
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+
+secure.txt
+graphify-out/
