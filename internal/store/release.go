@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,10 @@ const (
 	releaseAsset    = "podme-linux-amd64.zip"
 	releaseChecksum = releaseAsset + ".sha256"
 	releaseAPI      = "https://api.github.com/repos/" + releaseRepo + "/releases/latest"
+
+	maxReleaseJSON    = 2 << 20
+	maxReleaseArchive = 64 << 20
+	maxReleaseBinary  = 128 << 20
 )
 
 // ReleaseInfo is a Podme release on GitHub. Version is the tag without its
@@ -33,8 +38,28 @@ type ReleaseInfo struct {
 	ChecksumURL string
 }
 
+func validateReleaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("release URL is not https")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "github.com" && !strings.HasSuffix(host, ".githubusercontent.com") {
+		return fmt.Errorf("release URL host %q is not trusted", host)
+	}
+	return nil
+}
+
 func releaseClient() *http.Client {
-	return &http.Client{Timeout: 5 * time.Minute}
+	return &http.Client{
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateReleaseURL(req.URL.String())
+		},
+	}
 }
 
 // LatestRelease resolves the newest published release. Releases marked as
@@ -57,6 +82,13 @@ func LatestRelease(ctx context.Context) (ReleaseInfo, error) {
 		return ReleaseInfo{}, fmt.Errorf("checking GitHub releases: %s", resp.Status)
 	}
 
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseJSON+1))
+	if err != nil {
+		return ReleaseInfo{}, fmt.Errorf("reading the GitHub release: %w", err)
+	}
+	if len(data) > maxReleaseJSON {
+		return ReleaseInfo{}, fmt.Errorf("reading the GitHub release: response is too large")
+	}
 	var body struct {
 		TagName string `json:"tag_name"`
 		Assets  []struct {
@@ -64,7 +96,7 @@ func LatestRelease(ctx context.Context) (ReleaseInfo, error) {
 			Browser string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(data, &body); err != nil {
 		return ReleaseInfo{}, fmt.Errorf("reading the GitHub release: %w", err)
 	}
 	if body.TagName == "" {
@@ -82,6 +114,14 @@ func LatestRelease(ctx context.Context) (ReleaseInfo, error) {
 	}
 	if url == "" {
 		return ReleaseInfo{}, fmt.Errorf("release %s has no %s asset", body.TagName, releaseAsset)
+	}
+	if err := validateReleaseURL(url); err != nil {
+		return ReleaseInfo{}, fmt.Errorf("release %s asset: %w", body.TagName, err)
+	}
+	if checksumURL != "" {
+		if err := validateReleaseURL(checksumURL); err != nil {
+			return ReleaseInfo{}, fmt.Errorf("release %s checksum: %w", body.TagName, err)
+		}
 	}
 
 	return ReleaseInfo{
@@ -116,6 +156,9 @@ func UpdateAvailable(ctx context.Context) (ReleaseInfo, bool, error) {
 // executable. The directory must be writable by the current user, which is why
 // the installer puts the binary in ~/.local/bin.
 func downloadReleaseAsset(ctx context.Context, url string) ([]byte, error) {
+	if err := validateReleaseURL(url); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -189,6 +232,9 @@ func InstallRelease(ctx context.Context, release ReleaseInfo) error {
 		return err
 	}
 
+	if err := validateReleaseURL(release.URL); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, release.URL, nil)
 	if err != nil {
 		return err
@@ -210,9 +256,14 @@ func InstallRelease(ctx context.Context, release ReleaseInfo) error {
 	}
 	defer func() { _ = os.Remove(archive.Name()) }()
 
-	if _, err := io.Copy(archive, resp.Body); err != nil {
+	written, err := io.Copy(archive, io.LimitReader(resp.Body, maxReleaseArchive+1))
+	if err != nil {
 		_ = archive.Close()
 		return fmt.Errorf("downloading %s: %w", release.Tag, err)
+	}
+	if written > maxReleaseArchive {
+		_ = archive.Close()
+		return fmt.Errorf("downloading %s: archive is too large", release.Tag)
 	}
 	if err := archive.Close(); err != nil {
 		return err
@@ -266,12 +317,22 @@ func readReleaseBinary(archive string) ([]byte, error) {
 		if file.FileInfo().IsDir() || filepath.Base(file.Name) != "podmecli" {
 			continue
 		}
+		if file.UncompressedSize64 > maxReleaseBinary {
+			return nil, fmt.Errorf("the release binary is too large")
+		}
 		opened, err := file.Open()
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = opened.Close() }()
-		return io.ReadAll(opened)
+		data, err := io.ReadAll(io.LimitReader(opened, maxReleaseBinary+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxReleaseBinary {
+			return nil, fmt.Errorf("the release binary is too large")
+		}
+		return data, nil
 	}
 	return nil, fmt.Errorf("the release archive does not contain a podmecli binary")
 }

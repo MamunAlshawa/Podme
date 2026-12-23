@@ -88,60 +88,73 @@ func uninstallApp(ctx context.Context, app string, allVolumes bool) error {
 		}
 	}
 
+	var ownedVolumes map[string]bool
+	if allVolumes {
+		names, err := appVolumeNames(app)
+		if err != nil {
+			return fmt.Errorf("collecting volumes for %s: %w", app, err)
+		}
+		ownedVolumes = make(map[string]bool, len(names))
+		for _, name := range names {
+			ownedVolumes[name] = true
+		}
+	}
+
 	if len(quadlets) > 0 {
 		if err := systemctlAction(ctx, app, "stop"); err != nil {
 			return fmt.Errorf("stopping it before uninstalling, nothing has been removed: %w", err)
 		}
 	}
 
+	cleanupErrs := make([]error, 0)
 	slog.Debug("running daemon-reload", slog.String("app", app))
 	if err := daemonReload(ctx); err != nil {
 		slog.Warn("daemon-reload failed", slog.String("app", app), slog.Any("error", err))
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("reloading systemd: %w", err))
 	}
 
 	if err := os.RemoveAll(cacheDir); err != nil {
 		slog.Warn("failed to remove cache dir", slog.String("app", app), slog.String("path", cacheDir), slog.Any("error", err))
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("removing cache directory: %w", err))
 	}
 
 	for _, quadlet := range quadlets {
 		file := filepath.Join(systemdDir, quadlet)
-		if err := os.Remove(file); err != nil {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("failed to remove file", slog.String("app", app), slog.String("file", file), slog.Any("error", err))
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("removing unit %s: %w", quadlet, err))
 		}
 	}
 
 	if err := RemoveCaddyRoute(ctx, app); err != nil {
 		slog.Warn("failed to remove caddy route", slog.String("app", app), slog.Any("error", err))
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("removing proxy route: %w", err))
 	}
 
 	if allVolumes {
 		slog.Debug("removing volumes", slog.String("app", app))
-		// The first volume has no suffix (podme-ghost), the rest do
-		// (podme-ghost-db), so both shapes belong to the app.
-		names, err := listVolumes(ctx, volumePrefix+app)
+		volumes, err := listVolumes(ctx, volumePrefix)
 		if err != nil {
 			slog.Warn("failed to list volumes", slog.String("app", app), slog.Any("error", err))
-		}
-		for _, name := range names {
-			if !appOwnsVolume(app, name) {
-				continue
-			}
-			if err := removeVolume(ctx, name); err != nil {
-				slog.Warn("failed to remove volume", slog.String("app", app), slog.String("volume", name), slog.Any("error", err))
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("listing volumes: %w", err))
+		} else {
+			for _, name := range volumes {
+				if !ownedVolumes[name] {
+					continue
+				}
+				if err := removeVolume(ctx, name); err != nil {
+					slog.Warn("failed to remove volume", slog.String("app", app), slog.String("volume", name), slog.Any("error", err))
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("removing volume %s: %w", name, err))
+				}
 			}
 		}
 	}
 
 	slog.Debug("app uninstalled", slog.String("app", app))
+	if len(cleanupErrs) > 0 {
+		return fmt.Errorf("uninstalled with cleanup errors: %w", errors.Join(cleanupErrs...))
+	}
 	return nil
-}
-
-// appOwnsVolume reports whether a podme- volume belongs to one app. The
-// shared mariadb volume is named podme-mariadb-config, so an app named e.g.
-// bookstack never matches it and uninstall --all leaves the shared database
-// and every other app's data in place.
-func appOwnsVolume(app, volume string) bool {
-	return volume == volumePrefix+app || strings.HasPrefix(volume, volumePrefix+app+"-")
 }
 
 func AppStatus(ctx context.Context, app string) (AppServiceStatus, error) {

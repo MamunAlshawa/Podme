@@ -76,7 +76,7 @@ func validateEmail(email string) (string, error) {
 	return email, nil
 }
 
-func SaveEmail(email string) error {
+func SaveEmail(email string) error { //nolint:dupl // single-field config setters mirror each other
 	email, err := validateEmail(email)
 	if err != nil {
 		return err

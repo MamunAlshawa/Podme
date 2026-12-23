@@ -181,18 +181,33 @@ func HostTimezone() string {
 	return "Etc/UTC"
 }
 
-// SaveTimezone validates against the zoneinfo database on disk, so a typo is
-// rejected at set time rather than producing a container that starts in UTC.
-func SaveTimezone(timezone string) error {
+// validateTimezone checks a name against the host's TZif database and returns
+// the trimmed value.
+func validateTimezone(timezone string) (string, error) {
 	timezone = strings.TrimSpace(timezone)
 	switch {
 	case timezone == "":
-		return invalid(fmt.Errorf("timezone is empty"))
+		return "", invalid(fmt.Errorf("timezone is empty"))
 	case strings.HasPrefix(timezone, "/"), strings.Contains(timezone, ".."):
-		return invalid(fmt.Errorf("timezone %q is not a valid name", timezone))
+		return "", invalid(fmt.Errorf("timezone %q is not a valid name", timezone))
 	}
-	if _, err := os.Stat(filepath.Join("/usr/share/zoneinfo", timezone)); err != nil {
-		return invalid(fmt.Errorf("unknown timezone %q", timezone))
+	path := filepath.Join(zoneinfoDir, timezone)
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", invalid(fmt.Errorf("unknown timezone %q", timezone))
+	}
+	if !info.Mode().IsRegular() || !isZoneFile(path, timezone) {
+		return "", invalid(fmt.Errorf("timezone %q is not a valid zone", timezone))
+	}
+	return timezone, nil
+}
+
+// SaveTimezone validates against the zoneinfo database on disk, so a typo is
+// rejected at set time rather than producing a container that starts in UTC.
+func SaveTimezone(timezone string) error { //nolint:dupl // single-field config setters mirror each other
+	timezone, err := validateTimezone(timezone)
+	if err != nil {
+		return err
 	}
 	return updateConfig(func(cfg *Config) error {
 		cfg.Timezone = timezone

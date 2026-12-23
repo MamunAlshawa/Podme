@@ -117,6 +117,11 @@ func resolveEnvKey(app, key, raw, domain string, cfg *appConfigFile) (string, bo
 		if err != nil {
 			return "", false, err
 		}
+		// A per-app Meilisearch key is created during ensureStack, after the
+		// first token pass. Leave the saved value untouched until provisioned.
+		if val == "" {
+			return "", false, nil
+		}
 		old := ""
 		if cfg.Env != nil {
 			old = cfg.Env[key]

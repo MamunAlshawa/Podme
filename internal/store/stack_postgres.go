@@ -74,6 +74,15 @@ func provisionPostgres(ctx context.Context, app string, c stackCreds) error {
 			return fmt.Errorf("creating the database for %s: %w", app, err)
 		}
 	}
+	// PostgreSQL grants CONNECT and TEMPORARY to PUBLIC on new databases by
+	// default. The app owns its database directly; other app roles must not be
+	// able to open it.
+	isolateSQL := fmt.Sprintf(
+		`REVOKE ALL ON DATABASE "%s" FROM PUBLIC; GRANT CONNECT, TEMPORARY ON DATABASE "%s" TO "%s";`,
+		c.database, c.database, c.user)
+	if _, err := postgresPSQL(ctx, "postgres", isolateSQL, false); err != nil {
+		return fmt.Errorf("restricting the database for %s: %w", app, err)
+	}
 	return provisionPostgresExtensions(ctx, app, c.database)
 }
 

@@ -3,6 +3,8 @@ package store
 import (
 	"slices"
 	"strings"
+
+	"go.yaml.in/yaml/v4"
 )
 
 func scalarValue(raw string) string {
@@ -66,4 +68,24 @@ func envKeys(content string) []string {
 		keys = append(keys, key)
 	}
 	return keys
+}
+
+// composeVolumeNames lists the top-level named volumes declared by a rendered
+// compose file. Only these exact names belong to an app; prefix matching would
+// let an app such as "calibre" claim "calibre-web" volumes.
+func composeVolumeNames(content string) ([]string, error) {
+	var doc struct {
+		Volumes map[string]any `yaml:"volumes"`
+	}
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(doc.Volumes))
+	for name := range doc.Volumes {
+		if strings.HasPrefix(name, volumePrefix) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
 }

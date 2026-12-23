@@ -179,6 +179,9 @@ func UpdateAppEnv(ctx context.Context, app string, env map[string]string) error 
 		return appErr(app, err)
 	}
 
+	if err := ensureStack(ctx, meta.Requires, app, domain); err != nil {
+		return appErr(app, err)
+	}
 	rendered, err := renderApp(app, domain)
 	if err != nil {
 		return appErr(app, err)

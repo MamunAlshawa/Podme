@@ -58,19 +58,24 @@ func waitForMongo(ctx context.Context) error {
 // to the app's database. The extra _stat/_audit/_restore names match what
 // Unifi creates and are harmless for other Mongo apps.
 func provisionMongo(ctx context.Context, app string, c stackCreds) error {
-	roles, err := json.Marshal([]map[string]string{
-		{"role": "clusterMonitor", "db": "admin"},
-		{"role": "dbOwner", "db": c.database},
-		{"role": "dbOwner", "db": c.database + "_stat"},
-		{"role": "dbOwner", "db": c.database + "_audit"},
-		{"role": "dbOwner", "db": c.database + "_restore"},
-	})
+	roles := []map[string]string{{"role": "dbOwner", "db": c.database}}
+	if app == "unifi-network-application" {
+		// Unifi creates its own statistics/audit/restore databases beside the
+		// configured one. Other Mongo apps only receive their own dbOwner grant.
+		roles = append(roles,
+			map[string]string{"role": "clusterMonitor", "db": "admin"},
+			map[string]string{"role": "dbOwner", "db": c.database + "_stat"},
+			map[string]string{"role": "dbOwner", "db": c.database + "_audit"},
+			map[string]string{"role": "dbOwner", "db": c.database + "_restore"},
+		)
+	}
+	roleJSON, err := json.Marshal(roles)
 	if err != nil {
 		return err
 	}
 	script := fmt.Sprintf(
 		`const adminDb = db.getSiblingDB("admin"); const appPassword = process.env.PODME_MONGO_APP_PASSWORD; const roles = %s; if (adminDb.getUser(%q)) { adminDb.updateUser(%q, {pwd: appPassword, roles: roles}); } else { adminDb.createUser({user: %q, pwd: appPassword, roles: roles}); }`,
-		string(roles), c.user, c.user, c.user)
+		string(roleJSON), c.user, c.user, c.user)
 	if _, err := mongoEval(ctx, script, 60*time.Second, []string{"PODME_MONGO_APP_PASSWORD=" + c.password}, []string{c.password}); err != nil {
 		return fmt.Errorf("creating a mongo user for %s: %w", app, err)
 	}

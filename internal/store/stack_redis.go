@@ -93,6 +93,9 @@ func provisionRedis(ctx context.Context, app string, spec redisSpec, c stackCred
 func redisACLArgs(c stackCreds) []string {
 	return []string{
 		"ACL", "SETUSER", c.user, "reset", "on",
-		"~*", "&*", "+@all",
+		"~*", "&*", "+@all", "-@admin",
+		"-flushall", "-flushdb", "-swapdb", "-keys", "-sort", "-sort_ro",
+		"-restore", "-migrate", "-debug", "-monitor", "-shutdown", "-acl",
+		"-save", "-bgsave", "-bgrewriteaof",
 	}
 }

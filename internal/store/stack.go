@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -123,6 +125,9 @@ func stackValue(app string, token envtoken.Token, cfg *appConfigFile) (string, e
 // ensureStack starts every service the app requires and provisions the app's
 // access to each. Callers hold no lock: installing a service takes it.
 func ensureStack(ctx context.Context, requires []string, app, domain string) error {
+	if len(requires) == 0 {
+		return nil
+	}
 	cfg, err := loadAppConfig(app)
 	if err != nil {
 		return err
@@ -180,15 +185,31 @@ var nonIdent = regexp.MustCompile(`[^a-z0-9]+`)
 // stackIdent derives an app's database, role and user name. They share it, so
 // a credential pair is always app-specific inside a shared service.
 func stackIdent(app string) string {
-	safe := nonIdent.ReplaceAllString(strings.ToLower(app), "_")
+	lower := strings.ToLower(app)
+	safe := nonIdent.ReplaceAllString(lower, "_")
 	safe = strings.Trim(safe, "_")
 	if safe == "" {
 		safe = "app"
 	}
-	if len(safe) > 20 {
-		safe = safe[:20]
+	// Keep the existing identifier for ordinary short app names. Names that
+	// would collapse together after truncation or repeated hyphen folding get a
+	// hash suffix so two apps never share a role, database or password.
+	canonical := app == lower &&
+		strings.ReplaceAll(app, "-", "_") == safe &&
+		len(safe) <= 20
+	if canonical {
+		return "podme_" + safe
 	}
-	return "podme_" + safe
+	sum := sha256.Sum256([]byte(app))
+	suffix := hex.EncodeToString(sum[:6])
+	if len(safe) > 40 {
+		safe = safe[:40]
+	}
+	safe = strings.TrimRight(safe, "_")
+	if safe == "" {
+		safe = "app"
+	}
+	return "podme_" + safe + "_" + suffix
 }
 
 // stackCredsWithPassword gives an app a generated password saved under a

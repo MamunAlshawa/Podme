@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -40,24 +41,44 @@ secrets are redacted, but always review the report before sharing it.`,
 			fmt.Print(report)
 			return nil
 		}
-		file, err := os.OpenFile(reportOut, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
+		if err := writeReportFile(reportOut, report); err != nil {
 			return fmt.Errorf("writing %s: %w", reportOut, err)
-		}
-		if _, err := file.WriteString(report); err != nil {
-			_ = file.Close()
-			return fmt.Errorf("writing %s: %w", reportOut, err)
-		}
-		if err := file.Chmod(0o600); err != nil {
-			_ = file.Close()
-			return fmt.Errorf("securing %s: %w", reportOut, err)
-		}
-		if err := file.Close(); err != nil {
-			return fmt.Errorf("closing %s: %w", reportOut, err)
 		}
 		fmt.Printf("Report written to %s\n", reportOut)
 		return nil
 	},
+}
+
+func writeReportFile(path, report string) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".podme-report-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err = tmp.WriteString(report); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 func buildReport() string {

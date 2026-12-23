@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,8 +20,10 @@ import (
 )
 
 const (
-	maxEntrySize    = 100 << 30
-	volumeNameRegex = `^podme-[a-zA-Z0-9_-]+$`
+	maxEntrySize        = 100 << 30
+	maxConfigEntrySize  = 8 << 20
+	maxConfigArchiveLen = 16 << 20
+	volumeNameRegex     = `^podme-[a-zA-Z0-9_-]+$`
 
 	// configEntry carries config.json, apps/*.json and the list of apps that
 	// were installed. Its name deliberately fails the volume pattern, so a
@@ -31,7 +34,10 @@ const (
 	installedList = "installed.txt"
 )
 
-var validVolumeName = regexp.MustCompile(volumeNameRegex)
+var (
+	validVolumeName      = regexp.MustCompile(volumeNameRegex)
+	internalSecretFormat = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+)
 
 // BackupResult reports what a backup touched. Volumes holds volume names,
 // Apps the apps that were installed when an archive was made (import only),
@@ -52,18 +58,23 @@ func stopAllApps(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get installed apps for backup stop: %w", err)
 	}
-	stopped := make([]string, 0)
+	names := make([]string, 0, len(installedApps))
 	for appName := range installedApps {
+		names = append(names, appName)
+	}
+	slices.Sort(names)
+	stopped := make([]string, 0, len(names))
+	for _, appName := range names {
 		status, err := AppStatus(ctx, appName)
 		if err != nil {
-			return nil, fmt.Errorf("failed to check status of %s: %w", appName, err)
+			return stopped, fmt.Errorf("failed to check status of %s: %w", appName, err)
 		}
 		if status.ActiveState == "inactive" {
 			slog.Debug("app already stopped, skipping stop for backup", slog.String("app", appName))
 			continue
 		}
 		if err := StopApp(ctx, appName); err != nil {
-			return nil, fmt.Errorf("failed to stop %s for backup: %w", appName, err)
+			return stopped, fmt.Errorf("failed to stop %s for backup: %w", appName, err)
 		}
 		stopped = append(stopped, appName)
 		slog.Debug("stopped app for backup", slog.String("app", appName))
@@ -90,7 +101,9 @@ func BackupExport(ctx context.Context, dest string) (BackupResult, error) {
 		return result, fmt.Errorf("failed to create backup directory: %w", err)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "podme-backup-")
+	// Stage the tar files beside the destination, so they use the same
+	// filesystem and not a possibly small /tmp tmpfs.
+	tmpDir, err := os.MkdirTemp(filepath.Dir(dest), ".podme-backup-")
 	if err != nil {
 		return result, err
 	}
@@ -134,8 +147,8 @@ func BackupExport(ctx context.Context, dest string) (BackupResult, error) {
 		}
 		// stderr stays out of the tar: sharing the file with podman would
 		// interleave any warning into the archive at the same offset.
-		var stderr bytes.Buffer
-		runErr := runTo(ctx, 5*time.Minute, f, &stderr, "podman", "volume", "export", volume)
+		stderr := &limitedBuffer{limit: 1 << 20}
+		runErr := runTo(ctx, 5*time.Minute, f, stderr, "podman", "volume", "export", volume)
 		_ = f.Close()
 		if runErr != nil {
 			_ = os.Remove(tmpPath)
@@ -282,46 +295,174 @@ func writeTarMember(tw *tar.Writer, name string, data []byte) error {
 	return err
 }
 
-// restoreConfigArchive writes config.json and apps/*.json back and returns the
-// apps that were installed when the archive was made. Members it does not
-// know are ignored, so an archive from a newer Podme still restores.
+// restoreConfigArchive validates and writes config.json and apps/*.json back,
+// returning the apps that were installed when the archive was made. Members it
+// does not know are ignored, so an archive from a newer Podme still restores.
+// Nothing is written until every known member has validated.
 func restoreConfigArchive(r io.Reader) ([]string, error) {
+	type pendingWrite struct {
+		path func() (string, error)
+		data []byte
+	}
 	var apps []string
-	tr := tar.NewReader(r)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return apps, nil
+	var pending []pendingWrite
+	total := 0
+	readMember := func(hdr *tar.Header, tr io.Reader) ([]byte, error) {
+		if hdr.Size > maxConfigEntrySize {
+			return nil, fmt.Errorf("%s exceeds max size", hdr.Name)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("reading the saved configuration: %w", err)
-		}
-		if hdr.Typeflag != tar.TypeReg || hdr.Size > maxEntrySize {
-			continue
+		if total+int(hdr.Size) > maxConfigArchiveLen {
+			return nil, fmt.Errorf("saved configuration exceeds max size")
 		}
 		data, err := io.ReadAll(tr)
 		if err != nil {
 			return nil, fmt.Errorf("reading %s: %w", hdr.Name, err)
 		}
+		total += len(data)
+		return data, nil
+	}
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading the saved configuration: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
 		switch {
 		case hdr.Name == installedList:
+			data, err := readMember(hdr, tr)
+			if err != nil {
+				return nil, err
+			}
 			for line := range strings.SplitSeq(string(data), "\n") {
 				if name := strings.TrimSpace(line); validateAppName(name) == nil {
 					apps = append(apps, name)
 				}
 			}
 		case hdr.Name == configFileName:
-			err = writeConfigMember(configPath, data)
+			data, err := readMember(hdr, tr)
+			if err != nil {
+				return nil, err
+			}
+			data, err = validateRestoredConfig(data)
+			if err != nil {
+				return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
+			}
+			pending = append(pending, pendingWrite{path: configPath, data: data})
 		case strings.HasPrefix(hdr.Name, "apps/") && strings.HasSuffix(hdr.Name, ".json"):
-			// appConfigPath validates the name before it becomes a path.
-			err = writeConfigMember(func() (string, error) {
-				return appConfigPath(strings.TrimSuffix(strings.TrimPrefix(hdr.Name, "apps/"), ".json"))
-			}, data)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
+			app := strings.TrimSuffix(strings.TrimPrefix(hdr.Name, "apps/"), ".json")
+			if err := validateAppName(app); err != nil {
+				return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
+			}
+			data, err := readMember(hdr, tr)
+			if err != nil {
+				return nil, err
+			}
+			data, err = validateRestoredAppConfig(app, data)
+			if err != nil {
+				return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
+			}
+			pending = append(pending, pendingWrite{
+				path: func() (string, error) { return appConfigPath(app) },
+				data: data,
+			})
 		}
 	}
+	for _, item := range pending {
+		if err := writeConfigMember(item.path, item.data); err != nil {
+			return nil, fmt.Errorf("restoring configuration: %w", err)
+		}
+	}
+	return apps, nil
+}
+
+func validateRestoredConfig(data []byte) ([]byte, error) {
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("saved config is not valid JSON: %w", err)
+	}
+	if cfg.Domain != "" {
+		if err := validateDomain(cfg.Domain); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Bind != "" {
+		if err := validateBind(cfg.Bind); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Scheme != "" && cfg.Scheme != "http" && cfg.Scheme != "https" {
+		return nil, fmt.Errorf("scheme %q is not http or https", cfg.Scheme)
+	}
+	switch cfg.TLS {
+	case "", TLSInternal, TLSAcme, "off":
+	default:
+		return nil, fmt.Errorf("tls mode %q is not acme or internal", cfg.TLS)
+	}
+	if cfg.Email != "" {
+		email, err := validateEmail(cfg.Email)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Email = email
+	}
+	if cfg.Timezone != "" {
+		timezone, err := validateTimezone(cfg.Timezone)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Timezone = timezone
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func validateRestoredAppConfig(app string, data []byte) ([]byte, error) {
+	var cfg appConfigFile
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("saved config for %s is not valid JSON: %w", app, err)
+	}
+	for key, value := range cfg.Env {
+		if !envKeyPattern.MatchString(key) {
+			return nil, fmt.Errorf("env key %q is not valid", key)
+		}
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return nil, fmt.Errorf("env %s contains a newline or NUL", key)
+		}
+		if strings.HasPrefix(key, internalEnvPrefix) && !internalSecretFormat.MatchString(value) {
+			return nil, fmt.Errorf("internal env %s has an invalid value", key)
+		}
+	}
+	seenTargets := make(map[string]bool, len(cfg.Mounts))
+	for i := range cfg.Mounts {
+		m := &cfg.Mounts[i]
+		if m.Source == "" || !filepath.IsAbs(m.Source) {
+			return nil, fmt.Errorf("mount source %q must be an absolute path", m.Source)
+		}
+		if m.Target == "" || !filepath.IsAbs(m.Target) || m.Target == "/" {
+			return nil, fmt.Errorf("mount target %q must be an absolute path other than /", m.Target)
+		}
+		if strings.ContainsAny(m.Source+m.Target, "\r\n\x00") {
+			return nil, fmt.Errorf("mount paths cannot contain newlines or NUL")
+		}
+		if seenTargets[m.Target] {
+			return nil, fmt.Errorf("mount target %s is mounted twice", m.Target)
+		}
+		seenTargets[m.Target] = true
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func writeConfigMember(path func() (string, error), data []byte) error {
@@ -398,10 +539,39 @@ func restoreVolume(ctx context.Context, volumeName string, data io.Reader) error
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	if err := run(ctx, 5*time.Minute, "podman", "volume", "inspect", volumeName); err != nil {
+	if err := run(ctx, 30*time.Second, "podman", "volume", "exists", volumeName); err != nil {
 		slog.Debug("volume does not exist, creating", slog.String("volume", volumeName))
 		if err := run(ctx, 5*time.Minute, "podman", "volume", "create", volumeName); err != nil {
 			return fmt.Errorf("create volume %s: %w", volumeName, err)
+		}
+	} else {
+		// Import merges into existing files. Clear an idle volume first so a
+		// restore matches the archive instead of keeping stale data.
+		inUse, err := runOut(ctx, 30*time.Second, "podman", "ps", "--quiet", "--filter", "volume="+volumeName)
+		if err != nil {
+			return fmt.Errorf("checking whether volume %s is in use: %w", volumeName, err)
+		}
+		if strings.TrimSpace(string(inUse)) != "" {
+			// shortcut: an in-use volume (such as the running proxy's) keeps
+			// old files on restore; upgrade if live volumes must be snapshotted.
+			slog.Warn("not clearing an in-use volume before import", slog.String("volume", volumeName))
+		} else {
+			out, err := runOut(ctx, 30*time.Second, "podman", "volume", "inspect", volumeName, "--format", "{{.Mountpoint}}")
+			if err != nil {
+				return fmt.Errorf("inspecting volume %s: %w", volumeName, err)
+			}
+			mountpoint := strings.TrimSpace(string(out))
+			if mountpoint == "" || !filepath.IsAbs(mountpoint) {
+				return fmt.Errorf("volume %s has an invalid mountpoint", volumeName)
+			}
+			if err := run(ctx, 5*time.Minute, "podman", "unshare", "rm", "-rf", "--", mountpoint); err != nil {
+				return fmt.Errorf("clearing volume %s: %w", volumeName, err)
+			}
+			// An empty archive does not recreate the volume directory, so put
+			// the _data directory back before importing.
+			if err := run(ctx, 30*time.Second, "podman", "unshare", "mkdir", "-p", "--", mountpoint); err != nil {
+				return fmt.Errorf("recreating volume directory %s: %w", volumeName, err)
+			}
 		}
 	}
 

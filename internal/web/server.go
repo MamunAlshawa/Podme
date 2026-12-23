@@ -54,6 +54,12 @@ func Serve(ctx context.Context, addr string) error {
 		HideBanner:      true,
 		HidePort:        true,
 		GracefulTimeout: 10 * time.Second,
+		BeforeServeFunc: func(s *http.Server) error {
+			s.ReadHeaderTimeout = 10 * time.Second
+			s.ReadTimeout = 2 * time.Minute
+			s.IdleTimeout = 2 * time.Minute
+			return nil
+		},
 	}.Start(ctx, e)
 }
 
@@ -123,8 +129,10 @@ func httpErrorHandler(c *echo.Context, err error) {
 		code = http.StatusBadRequest
 		message = err.Error()
 	case errors.As(err, &appErr):
-		code = http.StatusBadRequest
-		message = err.Error()
+		// Unknown app errors can wrap host paths or command details. Only
+		// validation and command failures have safe client-facing messages.
+		code = http.StatusInternalServerError
+		message = "internal server error"
 	case errors.Is(err, context.Canceled):
 		code = http.StatusRequestTimeout
 		message = err.Error()
@@ -158,7 +166,8 @@ func sameOriginGuard(next echo.HandlerFunc) echo.HandlerFunc {
 		if origin := req.Header.Get("Origin"); origin != "" && !sameOrigin(origin, req.Host) {
 			return echo.NewHTTPError(http.StatusForbidden, "cross-origin request refused")
 		}
-		if req.ContentLength > 0 && !strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
+		if (req.ContentLength > 0 || req.ContentLength < 0 || len(req.TransferEncoding) > 0) &&
+			!strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
 			return echo.NewHTTPError(http.StatusUnsupportedMediaType, "content-type must be application/json")
 		}
 		return next(c)

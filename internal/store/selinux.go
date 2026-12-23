@@ -149,12 +149,20 @@ func relabelAppVolumes(ctx context.Context, app string) error {
 		return fmt.Errorf("checking SELinux relabel marker: %w", err)
 	}
 
-	names, err := listVolumes(ctx, volumePrefix+app)
+	ownedNames, err := appVolumeNames(app)
+	if err != nil {
+		return fmt.Errorf("collecting app volumes: %w", err)
+	}
+	owned := make(map[string]bool, len(ownedNames))
+	for _, name := range ownedNames {
+		owned[name] = true
+	}
+	names, err := listVolumes(ctx, volumePrefix)
 	if err != nil {
 		return fmt.Errorf("listing app volumes: %w", err)
 	}
 	for _, name := range names {
-		if !appOwnsVolume(app, name) {
+		if !owned[name] {
 			continue
 		}
 		out, err := runOut(ctx, 30*time.Second, "podman", "volume", "inspect", name, "--format", "{{.Mountpoint}}")

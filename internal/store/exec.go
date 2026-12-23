@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +19,44 @@ type commandOptions struct {
 	stdin   io.Reader
 	env     []string
 	secrets []string
+}
+
+// maxCommandOutput caps buffered command output so a noisy container or
+// command cannot exhaust the CLI/server memory.
+const maxCommandOutput = 8 << 20
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = b.buf.Write(p[:remaining])
+			b.truncated = true
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	text := b.buf.String()
+	if b.truncated {
+		text += "\n[output truncated]"
+	}
+	return text
 }
 
 func run(ctx context.Context, timeout time.Duration, args ...string) error {
@@ -72,20 +112,24 @@ func runWithOptions(ctx context.Context, timeout time.Duration, opts commandOpti
 	if len(opts.env) > 0 {
 		cmd.Env = append(os.Environ(), opts.env...)
 	}
-	out, err := cmd.CombinedOutput()
+	out := &limitedBuffer{limit: maxCommandOutput}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	err := cmd.Run()
+	data := []byte(out.String())
 	if err == nil {
-		return out, nil
+		return data, nil
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		return out, &CmdError{
+		return data, &CmdError{
 			Args:    redactArgs(args, opts.secrets),
 			Timeout: timeout,
 			Err:     context.DeadlineExceeded,
 		}
 	}
-	return out, &CmdError{
+	return data, &CmdError{
 		Args:   redactArgs(args, opts.secrets),
-		Output: redactText(strings.TrimSpace(string(out)), opts.secrets),
+		Output: redactText(strings.TrimSpace(string(data)), opts.secrets),
 		Err:    err,
 	}
 }
