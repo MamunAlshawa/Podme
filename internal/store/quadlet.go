@@ -143,64 +143,11 @@ func ensureSharedNetworkUnit(systemdDir string) error {
 	return writeFileAtomic(filepath.Join(systemdDir, sharedNetworkUnit), []byte(content), filePerm)
 }
 
-// addPodNetworkConfig adds the shared network and optional service DNS alias to
-// a [Pod] section. Podlet puts networks on containers for --pod composes, which
-// cannot work because pod members share the pod's network namespace, so Podme
-// attaches the network on the pod unit itself.
-func addPodNetworkConfig(content, alias string) (string, bool) {
-	lines := strings.Split(content, "\n")
-	header := sectionHeader(lines, "[Pod]")
-	if header < 0 {
-		return content, false
-	}
-	end := len(lines)
-	for i := header + 1; i < len(lines); i++ {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), "[") {
-			end = i
-			break
-		}
-	}
-	hasNetwork := false
-	hasAlias := alias == ""
-	for _, line := range lines[header+1 : end] {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "Network="+sharedNetworkUnit {
-			hasNetwork = true
-		}
-		if alias != "" && trimmed == "NetworkAlias="+alias {
-			hasAlias = true
-		}
-	}
-	var add []string
-	if !hasNetwork {
-		add = append(add, "Network="+sharedNetworkUnit)
-	}
-	if !hasAlias {
-		add = append(add, "NetworkAlias="+alias)
-	}
-	if len(add) == 0 {
-		return content, false
-	}
-	lines = slices.Insert(lines, header+1, add...)
-	return strings.Join(lines, "\n"), true
-}
-
-func patchPodNetworkFile(path, alias string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if sectionHeader(strings.Split(string(data), "\n"), "[Pod]") < 0 {
-		return fmt.Errorf("%s has no [Pod] section", filepath.Base(path))
-	}
-	updated, changed := addPodNetworkConfig(string(data), alias)
-	if !changed {
-		return nil
-	}
-	return os.WriteFile(path, []byte(updated), filePerm)
-}
-
-func generateQuadlets(ctx context.Context, podlet, composePath, systemdDir string, usePod, sharedNetwork bool, networkAlias string) (names []string, err error) {
+// generateQuadlets converts compose to units and attaches the given Podme
+// networks to the generated [Pod] unit. Podlet puts networks on containers for
+// --pod composes, which cannot work because pod members share the pod's network
+// namespace, so Podme attaches them on the pod unit itself.
+func generateQuadlets(ctx context.Context, podlet, composePath, systemdDir string, usePod bool, networks []string, networkAlias string) (names []string, err error) {
 	tmpDir, err := os.MkdirTemp("", "podme-quadlet-")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create a temporary directory for podlet: %w", err)
@@ -236,8 +183,8 @@ func generateQuadlets(ctx context.Context, podlet, composePath, systemdDir strin
 		return nil, err
 	}
 
-	if sharedNetwork && !usePod {
-		return nil, fmt.Errorf("host-network apps cannot join the shared Podman network")
+	if len(networks) > 0 && !usePod {
+		return nil, fmt.Errorf("host-network apps cannot join Podman networks")
 	}
 
 	entries, err := os.ReadDir(tmpDir)
@@ -251,9 +198,9 @@ func generateQuadlets(ctx context.Context, podlet, composePath, systemdDir strin
 			continue
 		}
 		name := entry.Name()
-		if sharedNetwork && strings.HasSuffix(name, ".pod") {
-			if err := patchPodNetworkFile(filepath.Join(tmpDir, name), networkAlias); err != nil {
-				return nil, fmt.Errorf("attaching %s to the shared network: %w", name, err)
+		if len(networks) > 0 && strings.HasSuffix(name, ".pod") {
+			if _, err := patchPodNetworkFile(filepath.Join(tmpDir, name), networks, networkAlias); err != nil {
+				return nil, fmt.Errorf("attaching %s to its networks: %w", name, err)
 			}
 			podFiles++
 		}
@@ -267,8 +214,8 @@ func generateQuadlets(ctx context.Context, podlet, composePath, systemdDir strin
 		}
 		names = append(names, name)
 	}
-	if sharedNetwork && podFiles == 0 {
-		return nil, fmt.Errorf("podlet did not generate a pod unit to attach to the shared network")
+	if len(networks) > 0 && podFiles == 0 {
+		return nil, fmt.Errorf("podlet did not generate a pod unit for its networks")
 	}
 	slices.Sort(names)
 	return names, nil

@@ -13,8 +13,9 @@ import (
 	"github.com/MamunAlshawa/PodmeCli/internal/envtoken"
 )
 
-// Shared service pods join the Podme network with their app name as a network
-// alias, so dependent apps resolve them by that name. There are no host ports.
+// Shared service pods stay single instances and join the per-app isolated
+// networks of the apps that require them, with their app name as a network
+// alias. There are no host ports.
 
 // stackCreds are the credentials a stack service provisions for one app.
 type stackCreds struct {

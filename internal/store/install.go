@@ -35,10 +35,15 @@ type renderedApp struct {
 	route bool
 	// hostNetwork apps are installed as plain containers, not as a pod.
 	hostNetwork bool
-	// sharedNetwork apps join the dedicated Podme network used by shared services.
-	sharedNetwork bool
-	// networkAlias is the DNS name a shared service pod registers on that network.
-	networkAlias string
+	// sharedService apps are the single shared service pods; their networks
+	// are derived from the dependent apps that are installed.
+	sharedService bool
+	// appNetwork is the per-app isolated network for pod apps.
+	appNetwork string
+	// serviceAlias is the DNS name a shared service pod registers on networks.
+	serviceAlias string
+	// requires lists the shared services this app depends on.
+	requires []string
 }
 
 // InstallApp installs an app from the store and starts it. The CLI and the
@@ -121,16 +126,37 @@ func installApp(ctx context.Context, app string, opts InstallOptions) error {
 	if err != nil {
 		return appErr(app, err)
 	}
+	beforeNetworks, beforeNetErr := appCurrentNetworks(app)
 	err = registerApp(ctx, app, rendered)
+	afterNetworks, afterNetErr := appCurrentNetworks(app)
 	unlock()
 	if err != nil {
 		return appErr(app, err)
 	}
 
 	// Single-click install: start what was just installed. A failed start
-	// leaves the app installed and reports why.
-	if err := startApp(ctx, app); err != nil {
-		return appErr(app, fmt.Errorf("installed, but failed to start: %w", err))
+	// leaves the app installed and reports why. A legacy active app whose pod
+	// unit moved to its isolated network must be restarted so the running pod
+	// actually migrates; shared services are updated live without a restart.
+	restarted := false
+	networkChanged := beforeNetErr == nil && afterNetErr == nil &&
+		len(afterNetworks) > 0 && !slices.Equal(beforeNetworks, afterNetworks)
+	if networkChanged && !rendered.sharedService {
+		status, statErr := AppStatus(ctx, app)
+		if statErr != nil {
+			return appErr(app, fmt.Errorf("installed, but failed to check whether it must restart on its new network: %w", statErr))
+		}
+		if status.ActiveState == "active" {
+			if err := systemctlAction(ctx, app, "restart"); err != nil {
+				return appErr(app, fmt.Errorf("installed, but failed to restart on its new network: %w", err))
+			}
+			restarted = true
+		}
+	}
+	if !restarted {
+		if err := startApp(ctx, app); err != nil {
+			return appErr(app, fmt.Errorf("installed, but failed to start: %w", err))
+		}
 	}
 	// Some apps still need their own first-run wizard steps done from inside
 	// the container; the hook is idempotent and skipped when already done.
@@ -293,14 +319,20 @@ func renderApp(app, domain string) (renderedApp, error) {
 
 	hostNetwork := composeUsesHostNetwork(content)
 	sharedService := isSharedServiceApp(app)
-	sharedNetwork := sharedService || len(meta.Requires) > 0
-	if sharedNetwork && hostNetwork {
-		return renderedApp{}, fmt.Errorf("uses host networking and cannot join the shared Podman network")
+	if hostNetwork && (sharedService || len(meta.Requires) > 0) {
+		return renderedApp{}, fmt.Errorf("uses host networking and cannot join Podman networks")
 	}
-	networkAlias := ""
+	appNetwork := ""
+	serviceAlias := ""
 	if sharedService {
-		networkAlias = app
+		serviceAlias = app
+	} else if !hostNetwork {
+		appNetwork, err = appNetworkName(app)
+		if err != nil {
+			return renderedApp{}, err
+		}
 	}
+	requires := slices.Clone(meta.Requires)
 	return renderedApp{
 		domain:        domain,
 		content:       content,
@@ -308,16 +340,17 @@ func renderApp(app, domain string) (renderedApp, error) {
 		port:          port,
 		route:         route,
 		hostNetwork:   hostNetwork,
-		sharedNetwork: sharedNetwork,
-		networkAlias:  networkAlias,
+		sharedService: sharedService,
+		appNetwork:    appNetwork,
+		serviceAlias:  serviceAlias,
+		requires:      requires,
 	}, nil
 }
 
 // registerApp writes the rendered compose, the proxy route and the systemd
 // units, in that order, and records the units once they are live. A failure
-// removes the route and units it created, so a failed install leaves none
-// behind; only the rendered cache compose stays, which uninstall removes.
-// The caller holds the lock.
+// removes the route and units it created, and for a fresh install first detaches
+// services and removes the app network. The caller holds the lock.
 func registerApp(ctx context.Context, app string, rendered renderedApp) (err error) {
 	storeDir, err := GetStoreDir()
 	if err != nil {
@@ -374,26 +407,32 @@ func registerApp(ctx context.Context, app string, rendered renderedApp) (err err
 	if err := os.MkdirAll(systemdDir, dirPerm); err != nil {
 		return fmt.Errorf("failed to create systemd directory: %w", err)
 	}
-	if rendered.sharedNetwork {
-		if err := ensureSharedNetworkUnit(systemdDir); err != nil {
-			return fmt.Errorf("writing the shared network unit: %w", err)
-		}
-	}
-
-	slog.Debug("converting compose file to quadlet units", slog.String("app", app), slog.String("podlet", podlet))
 	previousUnits, err := readQuadletRecord(app)
 	if err != nil {
 		return fmt.Errorf("reading the previous unit record: %w", err)
 	}
-	units, err := generateQuadlets(ctx, podlet, cacheComposePath, systemdDir, !rendered.hostNetwork, rendered.sharedNetwork, rendered.networkAlias)
+	installedBefore, err := InstalledAppNames()
 	if err != nil {
-		return err
+		return fmt.Errorf("checking installed apps: %w", err)
 	}
-	// The record is written only once the units are live, so a failure removes
-	// the copies and leaves nothing behind that InstalledAppNames would see.
+	freshInstall := !installedBefore[app]
+
+	var units []string
 	defer func() {
 		if err == nil {
 			return
+		}
+		if freshInstall {
+			if len(rendered.requires) > 0 {
+				if syncErr := syncRequiredServices(ctx, rendered.requires, nil, app); syncErr != nil {
+					slog.Warn("failed to detach services after a failed install", slog.String("app", app), slog.Any("error", syncErr))
+				}
+			}
+			if rendered.appNetwork != "" {
+				if rmErr := removeAppNetwork(ctx, app); rmErr != nil {
+					slog.Warn("failed to remove the app network after a failed install", slog.String("app", app), slog.Any("error", rmErr))
+				}
+			}
 		}
 		for _, name := range units {
 			if rmErr := os.Remove(filepath.Join(systemdDir, name)); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
@@ -401,6 +440,44 @@ func registerApp(ctx context.Context, app string, rendered renderedApp) (err err
 			}
 		}
 	}()
+
+	// Shared services stay single instances and join the networks of the apps
+	// that require them. Normal pod apps always get their own strict network,
+	// even when they do not use a shared service.
+	var networks []string
+	networkAlias := ""
+	if rendered.sharedService {
+		networks, err = serviceDesiredNetworks(app, nil, "")
+		if err != nil {
+			return err
+		}
+		for _, name := range networks {
+			if name == sharedNetworkName {
+				if err := ensureLegacyNetwork(ctx); err != nil {
+					return err
+				}
+				continue
+			}
+			if _, err := ensureAppNetwork(ctx, strings.TrimPrefix(name, appNetworkPrefix)); err != nil {
+				return err
+			}
+		}
+		networkAlias = rendered.serviceAlias
+		if networkAlias == "" {
+			networkAlias = app
+		}
+	} else if rendered.appNetwork != "" {
+		if _, err := ensureAppNetwork(ctx, app); err != nil {
+			return err
+		}
+		networks = []string{rendered.appNetwork}
+	}
+
+	slog.Debug("converting compose file to quadlet units", slog.String("app", app), slog.String("podlet", podlet))
+	units, err = generateQuadlets(ctx, podlet, cacheComposePath, systemdDir, !rendered.hostNetwork, networks, networkAlias)
+	if err != nil {
+		return err
+	}
 
 	// A store update can rename or drop a service. Without this, the old unit
 	// files stay on disk and daemon-reload keeps activating them.
@@ -420,6 +497,22 @@ func registerApp(ctx context.Context, app string, rendered renderedApp) (err err
 		return err
 	}
 	slog.Debug("daemon-reload completed", slog.String("app", app))
+
+	if rendered.sharedService {
+		if podFile := podFileNameFromUnits(units); podFile != "" {
+			if err := syncServiceLiveNetworks(ctx, podFile, app, networks); err != nil {
+				return err
+			}
+		}
+	} else if len(rendered.requires) > 0 {
+		var extra []string
+		if rendered.appNetwork != "" {
+			extra = []string{rendered.appNetwork}
+		}
+		if err := syncRequiredServices(ctx, rendered.requires, extra, ""); err != nil {
+			return err
+		}
+	}
 
 	if err := writeQuadletRecord(app, units); err != nil {
 		return fmt.Errorf("failed to record the generated units: %w", err)

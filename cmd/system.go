@@ -50,16 +50,18 @@ report which apps have updates.`,
 
 var purgeCmd = &cobra.Command{
 	Use:   "purge",
-	Short: "Purge all Podme volumes",
-	Long: `Remove every podman volume whose name starts with "podme-". This is
-irreversible: make a backup first with 'podmecli backup export'.`,
+	Short: "Purge all Podme volumes and per-app networks",
+	Long: `Remove every podman volume whose name starts with "podme-" and every
+per-app Podman network after detaching shared services from them. The shared
+"podme" network used by legacy apps is left in place. This is irreversible:
+make a backup first with 'podmecli backup export'.`,
 	Example: "  podmecli purge",
 	Args:    cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := store.PurgeVolumes(cmd.Context()); err != nil {
-			return fmt.Errorf("purging volumes: %w", err)
+			return fmt.Errorf("purging volumes and app networks: %w", err)
 		}
-		fmt.Printf("All Podme volumes purged.\n")
+		fmt.Printf("All Podme volumes and app networks purged.\n")
 		return nil
 	},
 }

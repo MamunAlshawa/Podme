@@ -29,7 +29,7 @@ func CurrentVersion() VersionInfo {
 	return VersionInfo{
 		Version:    v.Original(),
 		Prerelease: v.Prerelease(),
-		Message:    "This is an alpha release. Use with caution.",
+		Message:    "Podme is early pre-alpha and will change a lot, with no backward compatibility before 1.0. Do not use them in production.",
 	}
 }
 

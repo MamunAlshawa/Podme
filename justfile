@@ -9,7 +9,7 @@ tidy:
 
 # The single source of truth for the version, stamped into the binary at build
 # time. Bump it here rather than in Go code.
-VERSION := "0.0.34-alpha"
+VERSION := "0.0.35-alpha"
 LDFLAGS := "-X github.com/MamunAlshawa/PodmeCli/internal/store.Version=" + VERSION
 PROD_LDFLAGS := "-s -w " + LDFLAGS + " -X github.com/MamunAlshawa/PodmeCli/cmd.logLevelName=warn"
 

@@ -5,9 +5,8 @@
 # PodmeCli
 
 > [!WARNING]
-> ⚠️ Podme is an early alpha project under active development. Features,
-> configuration, and data may change without notice. Back up your data and use
-> it at your own risk.
+> ⚠️ Podme is early pre-alpha and will change a lot, with no backward
+> compatibility before 1.0. Do not use them in production.
 
 PodmeCli manages self-hosted apps on one Linux host with rootless Podman, user
 systemd/Quadlet units and Caddy. The CLI, web UI and app store ship in one

@@ -107,6 +107,22 @@ func uninstallApp(ctx context.Context, app string, allVolumes bool) error {
 	}
 
 	cleanupErrs := make([]error, 0)
+	requires := installedAppRequires(app)
+	detachFailed := false
+	if len(requires) > 0 {
+		if err := syncRequiredServices(ctx, requires, nil, app); err != nil {
+			slog.Warn("failed to detach services before uninstall", slog.String("app", app), slog.Any("error", err))
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("detaching services: %w", err))
+			detachFailed = true
+		}
+	}
+	if !detachFailed {
+		if err := removeAppNetwork(ctx, app); err != nil {
+			slog.Warn("failed to remove app network", slog.String("app", app), slog.Any("error", err))
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("removing app network: %w", err))
+		}
+	}
+
 	slog.Debug("running daemon-reload", slog.String("app", app))
 	if err := daemonReload(ctx); err != nil {
 		slog.Warn("daemon-reload failed", slog.String("app", app), slog.Any("error", err))

@@ -64,21 +64,23 @@ func PurgeVolumes(ctx context.Context) error {
 	}
 	defer unlock()
 
+	var cleanupErrs []error
+	if err := purgeAppNetworks(ctx); err != nil {
+		slog.Warn("failed to purge app networks", slog.Any("error", err))
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("purging app networks: %w", err))
+	}
+
 	slog.Debug("purging volumes")
 	names, err := listVolumes(ctx, volumePrefix)
 	if err != nil {
-		return fmt.Errorf("podman volume ls: %w", err)
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("podman volume ls: %w", err))
+		return errors.Join(cleanupErrs...)
 	}
-	if len(names) == 0 {
-		slog.Debug("no Podme volumes found")
-		return nil
-	}
-	var failed []error
 	for _, name := range names {
 		if err := removeVolume(ctx, name); err != nil {
 			slog.Warn("failed to remove volume", slog.String("volume", name), slog.Any("error", err))
-			failed = append(failed, fmt.Errorf("removing volume %s: %w", name, err))
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("removing volume %s: %w", name, err))
 		}
 	}
-	return errors.Join(failed...)
+	return errors.Join(cleanupErrs...)
 }
