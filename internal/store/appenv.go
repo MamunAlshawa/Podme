@@ -85,9 +85,6 @@ func ParseEnvFile(path string) (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading env file: %w", err)
 	}
-	if !validate.SingleLine(string(data)) {
-		return nil, fmt.Errorf("env file must contain single-line values without control characters")
-	}
 	out := map[string]string{}
 	for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {

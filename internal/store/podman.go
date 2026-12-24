@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -57,7 +58,29 @@ func removeVolume(ctx context.Context, name string) error {
 	return run(ctx, 30*time.Second, "podman", "volume", "rm", name)
 }
 
+// removeVolumeForce also removes a volume still referenced by a container.
+// Podman removes that container; the app pod or unit definition stays, so a
+// reinstall recreates it.
+func removeVolumeForce(ctx context.Context, name string) error {
+	return run(ctx, 30*time.Second, "podman", "volume", "rm", "--force", name)
+}
+
+func isCaddyVolume(name string) bool {
+	return name == caddyDataVolume || name == caddyCfgVolume
+}
+
 func PurgeVolumes(ctx context.Context) error {
+	return purgeVolumes(ctx, true)
+}
+
+// PurgeVolumesDeferCaddy removes networks and app data but leaves Caddy's
+// volumes for PurgeCaddyVolumes. The web API uses it so it can send its
+// response through Caddy before removing the Caddy container.
+func PurgeVolumesDeferCaddy(ctx context.Context) error {
+	return purgeVolumes(ctx, false)
+}
+
+func purgeVolumes(ctx context.Context, includeCaddy bool) error {
 	unlock, err := lockStore()
 	if err != nil {
 		return err
@@ -69,15 +92,89 @@ func PurgeVolumes(ctx context.Context) error {
 		slog.Warn("failed to purge app networks", slog.Any("error", err))
 		cleanupErrs = append(cleanupErrs, fmt.Errorf("purging app networks: %w", err))
 	}
+	cleanupErrs = append(cleanupErrs, stopInstalledAppsLocked(ctx)...)
+	if includeCaddy {
+		if err := stopCaddyLocked(ctx); err != nil {
+			cleanupErrs = append(cleanupErrs, err)
+		}
+	}
 
-	slog.Debug("purging volumes")
+	slog.Debug("purging volumes", slog.Bool("caddy", includeCaddy))
+	err = removeMatchingVolumes(ctx, func(name string) bool {
+		return includeCaddy || !isCaddyVolume(name)
+	})
+	if err != nil {
+		cleanupErrs = append(cleanupErrs, err)
+	}
+	return errors.Join(cleanupErrs...)
+}
+
+// stopInstalledAppsLocked stops every app unit so systemd's Restart=always does
+// not recreate a stopped container and its volume while purge runs. The caller
+// holds the store lock.
+func stopInstalledAppsLocked(ctx context.Context) []error {
+	installed, err := InstalledAppNames()
+	if err != nil {
+		return []error{fmt.Errorf("listing installed apps: %w", err)}
+	}
+	names := make([]string, 0, len(installed))
+	for name := range installed {
+		if name != caddyComposeName {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	var errs []error
+	for _, app := range names {
+		if err := stopApp(ctx, app); err != nil && !strings.Contains(err.Error(), "service not found") {
+			errs = append(errs, fmt.Errorf("stopping %s: %w", app, err))
+		}
+	}
+	return errs
+}
+
+func stopCaddyLocked(ctx context.Context) error {
+	installed, err := caddyInstalled()
+	if err != nil {
+		return fmt.Errorf("checking caddy: %w", err)
+	}
+	if !installed {
+		return nil
+	}
+	if err := run(ctx, 2*time.Minute, "systemctl", "--user", "stop", caddyUnit); err != nil {
+		return fmt.Errorf("stopping caddy: %w", err)
+	}
+	return nil
+}
+
+func PurgeCaddyVolumes(ctx context.Context) error {
+	unlock, err := lockStore()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	var cleanupErrs []error
+	if err := stopCaddyLocked(ctx); err != nil {
+		cleanupErrs = append(cleanupErrs, err)
+	}
+	if err := removeMatchingVolumes(ctx, isCaddyVolume); err != nil {
+		cleanupErrs = append(cleanupErrs, err)
+	}
+	return errors.Join(cleanupErrs...)
+}
+
+func removeMatchingVolumes(ctx context.Context, match func(string) bool) error {
 	names, err := listVolumes(ctx, volumePrefix)
 	if err != nil {
-		cleanupErrs = append(cleanupErrs, fmt.Errorf("podman volume ls: %w", err))
-		return errors.Join(cleanupErrs...)
+		return fmt.Errorf("podman volume ls: %w", err)
 	}
+	var cleanupErrs []error
 	for _, name := range names {
-		if err := removeVolume(ctx, name); err != nil {
+		if !match(name) {
+			continue
+		}
+		if err := removeVolumeForce(ctx, name); err != nil {
 			slog.Warn("failed to remove volume", slog.String("volume", name), slog.Any("error", err))
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("removing volume %s: %w", name, err))
 		}

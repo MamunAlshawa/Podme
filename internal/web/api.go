@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/MamunAlshawa/PodmeCli/internal/store"
 
@@ -551,10 +552,24 @@ func purgeVolumes(c *echo.Context) error {
 	if req.Confirm != "purge" {
 		return echo.NewHTTPError(http.StatusBadRequest, `send {"confirm":"purge"} to remove every podme volume`)
 	}
-	if err := store.PurgeVolumes(c.Request().Context()); err != nil {
+	if err := store.PurgeVolumesDeferCaddy(c.Request().Context()); err != nil {
 		return err
 	}
-	return c.NoContent(http.StatusNoContent)
+	if err := c.NoContent(http.StatusNoContent); err != nil {
+		return err
+	}
+	if flusher, ok := c.Response().(http.Flusher); ok {
+		flusher.Flush()
+	}
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := store.PurgeCaddyVolumes(ctx); err != nil {
+			slog.Error("finishing purge of caddy volumes failed", slog.String("error", store.RedactSensitive(err.Error())))
+		}
+	}()
+	return nil
 }
 
 // bindJSON treats an empty body as an empty request so handlers can accept both

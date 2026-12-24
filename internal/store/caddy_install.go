@@ -92,8 +92,18 @@ func InstallCaddy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	systemdDir, err := GetSystemdDir()
+	if err != nil {
+		return err
+	}
 	composePath := filepath.Join(dir, composeFileName)
 	caddyPath := filepath.Join(dir, "Caddyfile")
+	unitPath := filepath.Join(systemdDir, caddyComposeName+".container")
+	compose := caddyCompose(dir)
+	previousCompose, _ := os.ReadFile(composePath)
+	previousUnit, _ := os.ReadFile(unitPath)
+	caddyWasRunning := CaddyRunning(ctx)
+	restartNeeded := !caddyWasRunning || string(previousCompose) != compose
 
 	slog.Debug("setting up podme caddy", slog.String("dir", dir), slog.Int("port", caddyPort))
 
@@ -108,10 +118,6 @@ func InstallCaddy(ctx context.Context) error {
 	}
 
 	// Ensure systemd directory exists before podlet writes unit files
-	systemdDir, err := GetSystemdDir()
-	if err != nil {
-		return err
-	}
 	if err := os.MkdirAll(systemdDir, dirPerm); err != nil {
 		return fmt.Errorf("failed to create systemd directory: %w", err)
 	}
@@ -146,7 +152,7 @@ func InstallCaddy(ctx context.Context) error {
 		return fmt.Errorf("failed to write Caddyfile: %w", err)
 	}
 
-	if err := os.WriteFile(composePath, []byte(caddyCompose(dir)), 0o644); err != nil {
+	if err := os.WriteFile(composePath, []byte(compose), 0o644); err != nil {
 		return fmt.Errorf("failed to write caddy compose file: %w", err)
 	}
 
@@ -159,15 +165,22 @@ func InstallCaddy(ctx context.Context) error {
 	if err := run(ctx, 2*time.Minute, podlet, "--unit-directory", "--overwrite", "--install", "compose", composePath); err != nil {
 		return fmt.Errorf("podlet caddy compose: %w", err)
 	}
+	if currentUnit, readErr := os.ReadFile(unitPath); readErr == nil && string(currentUnit) != string(previousUnit) {
+		restartNeeded = true
+	}
 
 	if err := daemonReload(ctx); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %w", err)
 	}
 
-	// Restart, not start: the compose file may have changed (mounts, image), and
-	// 'systemctl start' on an active unit would keep the old container.
-	if err := run(ctx, 2*time.Minute, "systemctl", "--user", "restart", caddyUnit); err != nil {
-		return fmt.Errorf("systemctl restart %s: %w", caddyUnit, err)
+	// Restart when the container definition changed or the proxy is down. On a
+	// plain config change keep the running proxy and apply the new Caddyfile
+	// through the admin API: restarting it from a request it is proxying would
+	// cancel that request before the response is delivered.
+	if restartNeeded {
+		if err := run(ctx, 2*time.Minute, "systemctl", "--user", "restart", caddyUnit); err != nil {
+			return fmt.Errorf("systemctl restart %s: %w", caddyUnit, err)
+		}
 	}
 
 	// Verify service is actually active (not just start requested)
