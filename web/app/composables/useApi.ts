@@ -41,6 +41,12 @@ export interface PodmeUpdateResult {
   to?: string
 }
 
+export interface RollbackLeftover {
+  volume: string
+  destination?: string
+  import_id?: string
+}
+
 export interface Mount {
   source: string
   target: string
@@ -167,12 +173,22 @@ export function useApi() {
     upgradePodme: () =>
       call<PodmeUpdateResult>('/api/podme/update', { method: 'POST' }),
     backupExport: (path?: string) =>
-      call<{ volumes: number; stopped: string[] | null; apps: string[] | null }>('/api/backup/export', {
+      call<{
+        volumes: number
+        stopped: string[] | null
+        apps: string[] | null
+        leftovers: RollbackLeftover[] | null
+      }>('/api/backup/export', {
         method: 'POST',
         body: { path: path ?? '' },
       }),
     backupImport: (path: string) =>
-      call<{ imported: string[] | null; stopped: string[] | null; apps: string[] | null }>('/api/backup/import', {
+      call<{
+        imported: string[] | null
+        stopped: string[] | null
+        apps: string[] | null
+        leftovers: RollbackLeftover[] | null
+      }>('/api/backup/import', {
         method: 'POST',
         body: { path },
       }),

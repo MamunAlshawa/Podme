@@ -105,8 +105,7 @@ offline. Browsers warn until the CA is trusted on each client:
     sudo cp podme-local-ca.crt /etc/pki/ca-trust/source/anchors/
     sudo update-ca-trust
 
-On Debian use /usr/local/share/ca-certificates plus 'update-ca-certificates';
-on macOS and Windows import the file into the trust store.
+On macOS and Windows import the file into the trust store.
 `)
 		case store.TLSAcme:
 			email, _ := store.Email()

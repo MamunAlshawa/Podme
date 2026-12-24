@@ -504,6 +504,7 @@ func backupExport(c *echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, map[string]any{
 		"volumes": len(result.Volumes), "stopped": result.Stopped, "apps": result.Apps,
+		"leftovers": result.Leftovers,
 	})
 }
 
@@ -524,6 +525,7 @@ func backupImport(c *echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, map[string]any{
 		"imported": result.Volumes, "stopped": result.Stopped, "apps": result.Apps,
+		"leftovers": result.Leftovers,
 	})
 }
 

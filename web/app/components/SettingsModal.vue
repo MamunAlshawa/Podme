@@ -158,8 +158,9 @@
           <h3 class="text-sm font-semibold">Backup</h3>
           <p class="text-xs text-muted">
             Export stops every app for a consistent snapshot and leaves them stopped. The archive
-            holds the volumes and saved app settings, including secrets. After an import, run setup
-            and reinstall the listed apps.
+            holds the volumes and saved app settings, including secrets. Import validates the
+            archive before replacing idle volumes; in-use volumes are merged non-atomically. After
+            an import, run setup and reinstall the listed apps.
           </p>
           <UButton
             icon="i-lucide-download"
@@ -426,6 +427,15 @@ const upgrade = () =>
     return 'Updated to ' + res.to + '.'
   })
 
+const leftoverWarning = (items: { volume: string; destination?: string }[] | null | undefined) => {
+  if (!items?.length) return ''
+  return (
+    ' Leftover rollback volumes were kept: ' +
+    items.map((item) => (item.destination ? item.volume + ' (old ' + item.destination + ')' : item.volume)).join(', ') +
+    '.'
+  )
+}
+
 const exportBackup = () =>
   run('export', async () => {
     const res = await api.backupExport()
@@ -436,7 +446,8 @@ const exportBackup = () =>
       ' volume(s) and the settings of ' +
       (res.apps?.length ?? 0) +
       ' app(s).' +
-      (stopped ? ' ' + stopped + ' app(s) left stopped.' : '')
+      (stopped ? ' ' + stopped + ' app(s) left stopped.' : '') +
+      leftoverWarning(res.leftovers)
     )
   })
 
@@ -450,7 +461,8 @@ const importBackup = () =>
       ' volume(s) and the settings of ' +
       (res.apps?.length ?? 0) +
       ' app(s). Reinstall them to recreate their units.' +
-      (stopped ? ' ' + stopped + ' app(s) left stopped.' : '')
+      (stopped ? ' ' + stopped + ' app(s) left stopped.' : '') +
+      leftoverWarning(res.leftovers)
     )
   })
 

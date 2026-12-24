@@ -41,11 +41,13 @@ var (
 
 // BackupResult reports what a backup touched. Volumes holds volume names,
 // Apps the apps that were installed when an archive was made (import only),
-// and Stopped the apps stopped for a consistent snapshot and still stopped.
+// Stopped the apps stopped for a consistent snapshot and still stopped, and
+// Leftovers any old volumes retained by an interrupted import.
 type BackupResult struct {
-	Volumes []string
-	Apps    []string
-	Stopped []string
+	Volumes   []string
+	Apps      []string
+	Stopped   []string
+	Leftovers []RollbackLeftover
 }
 
 func DefaultBackupPath() string {
@@ -93,6 +95,12 @@ func BackupExport(ctx context.Context, dest string) (BackupResult, error) {
 	}
 	defer unlock()
 
+	if leftovers, err := FindRollbackLeftovers(ctx); err == nil {
+		result.Leftovers = leftovers
+	} else {
+		slog.Warn("checking for leftover rollback volumes", slog.Any("error", err))
+	}
+
 	if dest == "" {
 		dest = DefaultBackupPath()
 	}
@@ -113,6 +121,7 @@ func BackupExport(ctx context.Context, dest string) (BackupResult, error) {
 	if err != nil {
 		return result, err
 	}
+	volumes = slices.DeleteFunc(volumes, isInternalImportVolume)
 	if len(volumes) == 0 {
 		slog.Debug("no podme volumes found to backup")
 		return result, nil
@@ -203,39 +212,6 @@ func BackupExport(ctx context.Context, dest string) (BackupResult, error) {
 	return result, nil
 }
 
-// BackupImport stops every app and restores volumes and the saved
-// configuration from an archive made by BackupExport. The apps are left
-// stopped; their units are not part of a backup, so they are reinstalled.
-func BackupImport(ctx context.Context, src string) (BackupResult, error) {
-	var result BackupResult
-	unlock, err := lockStore()
-	if err != nil {
-		return result, err
-	}
-	defer unlock()
-
-	f, err := os.Open(src)
-	if err != nil {
-		return result, err
-	}
-	defer func() { _ = f.Close() }()
-
-	result.Stopped, err = stopAllApps(ctx)
-	if err != nil {
-		return result, err
-	}
-	volumes, apps, err := importFromArchive(ctx, f)
-	if err != nil {
-		return result, err
-	}
-	if len(volumes) == 0 {
-		return result, errors.New("archive contains no podme volume entries")
-	}
-	result.Volumes = volumes
-	result.Apps = apps
-	return result, nil
-}
-
 // installedAppList returns the installed app names, sorted.
 func installedAppList() ([]string, error) {
 	installed, err := InstalledAppNames()
@@ -293,92 +269,6 @@ func writeTarMember(tw *tar.Writer, name string, data []byte) error {
 	}
 	_, err := tw.Write(data)
 	return err
-}
-
-// restoreConfigArchive validates and writes config.json and apps/*.json back,
-// returning the apps that were installed when the archive was made. Members it
-// does not know are ignored, so an archive from a newer Podme still restores.
-// Nothing is written until every known member has validated.
-func restoreConfigArchive(r io.Reader) ([]string, error) {
-	type pendingWrite struct {
-		path func() (string, error)
-		data []byte
-	}
-	var apps []string
-	var pending []pendingWrite
-	total := 0
-	readMember := func(hdr *tar.Header, tr io.Reader) ([]byte, error) {
-		if hdr.Size > maxConfigEntrySize {
-			return nil, fmt.Errorf("%s exceeds max size", hdr.Name)
-		}
-		if total+int(hdr.Size) > maxConfigArchiveLen {
-			return nil, fmt.Errorf("saved configuration exceeds max size")
-		}
-		data, err := io.ReadAll(tr)
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", hdr.Name, err)
-		}
-		total += len(data)
-		return data, nil
-	}
-	tr := tar.NewReader(r)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("reading the saved configuration: %w", err)
-		}
-		if hdr.Typeflag != tar.TypeReg {
-			continue
-		}
-		switch {
-		case hdr.Name == installedList:
-			data, err := readMember(hdr, tr)
-			if err != nil {
-				return nil, err
-			}
-			for line := range strings.SplitSeq(string(data), "\n") {
-				if name := strings.TrimSpace(line); validateAppName(name) == nil {
-					apps = append(apps, name)
-				}
-			}
-		case hdr.Name == configFileName:
-			data, err := readMember(hdr, tr)
-			if err != nil {
-				return nil, err
-			}
-			data, err = validateRestoredConfig(data)
-			if err != nil {
-				return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
-			}
-			pending = append(pending, pendingWrite{path: configPath, data: data})
-		case strings.HasPrefix(hdr.Name, "apps/") && strings.HasSuffix(hdr.Name, ".json"):
-			app := strings.TrimSuffix(strings.TrimPrefix(hdr.Name, "apps/"), ".json")
-			if err := validateAppName(app); err != nil {
-				return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
-			}
-			data, err := readMember(hdr, tr)
-			if err != nil {
-				return nil, err
-			}
-			data, err = validateRestoredAppConfig(app, data)
-			if err != nil {
-				return nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
-			}
-			pending = append(pending, pendingWrite{
-				path: func() (string, error) { return appConfigPath(app) },
-				data: data,
-			})
-		}
-	}
-	for _, item := range pending {
-		if err := writeConfigMember(item.path, item.data); err != nil {
-			return nil, fmt.Errorf("restoring configuration: %w", err)
-		}
-	}
-	return apps, nil
 }
 
 func validateRestoredConfig(data []byte) ([]byte, error) {
@@ -463,128 +353,6 @@ func validateRestoredAppConfig(app string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-func writeConfigMember(path func() (string, error), data []byte) error {
-	target, err := path()
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(target, data, filePerm)
-}
-
-func importFromArchive(ctx context.Context, r io.Reader) ([]string, []string, error) {
-	cmd := exec.CommandContext(ctx, "zstd", "--decompress", "-c", "-")
-	cmd.Stdin = r
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, fmt.Errorf("zstd stdout pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("starting zstd: %w", err)
-	}
-
-	fail := func(err error) ([]string, []string, error) {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, nil, err
-	}
-
-	tr := tar.NewReader(stdout)
-	var imported, apps []string
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fail(fmt.Errorf("reading tar: %w", err))
-		}
-		if hdr.Typeflag != tar.TypeReg {
-			continue
-		}
-		if hdr.Size > maxEntrySize {
-			return fail(fmt.Errorf("entry %s exceeds max size", hdr.Name))
-		}
-		name := filepath.Base(hdr.Name)
-		if name != hdr.Name {
-			return fail(fmt.Errorf("invalid archive entry: path traversal not allowed"))
-		}
-		if name == configEntry {
-			if apps, err = restoreConfigArchive(tr); err != nil {
-				return fail(err)
-			}
-			continue
-		}
-		if !strings.HasSuffix(name, ".tar") {
-			continue
-		}
-		volumeName := strings.TrimSuffix(name, ".tar")
-		if !validVolumeName.MatchString(volumeName) {
-			return fail(fmt.Errorf("invalid volume name in archive: %s", volumeName))
-		}
-		if err := restoreVolume(ctx, volumeName, tr); err != nil {
-			return fail(err)
-		}
-		imported = append(imported, volumeName)
-	}
-	if err := cmd.Wait(); err != nil {
-		return nil, nil, fmt.Errorf("zstd decompression: %w", err)
-	}
-	return imported, apps, nil
-}
-
-func restoreVolume(ctx context.Context, volumeName string, data io.Reader) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-
-	if err := run(ctx, 30*time.Second, "podman", "volume", "exists", volumeName); err != nil {
-		slog.Debug("volume does not exist, creating", slog.String("volume", volumeName))
-		if err := run(ctx, 5*time.Minute, "podman", "volume", "create", volumeName); err != nil {
-			return fmt.Errorf("create volume %s: %w", volumeName, err)
-		}
-	} else {
-		// Import merges into existing files. Clear an idle volume first so a
-		// restore matches the archive instead of keeping stale data.
-		inUse, err := runOut(ctx, 30*time.Second, "podman", "ps", "--quiet", "--filter", "volume="+volumeName)
-		if err != nil {
-			return fmt.Errorf("checking whether volume %s is in use: %w", volumeName, err)
-		}
-		if strings.TrimSpace(string(inUse)) != "" {
-			// shortcut: an in-use volume (such as the running proxy's) keeps
-			// old files on restore; upgrade if live volumes must be snapshotted.
-			slog.Warn("not clearing an in-use volume before import", slog.String("volume", volumeName))
-		} else {
-			out, err := runOut(ctx, 30*time.Second, "podman", "volume", "inspect", volumeName, "--format", "{{.Mountpoint}}")
-			if err != nil {
-				return fmt.Errorf("inspecting volume %s: %w", volumeName, err)
-			}
-			mountpoint := strings.TrimSpace(string(out))
-			if mountpoint == "" || !filepath.IsAbs(mountpoint) {
-				return fmt.Errorf("volume %s has an invalid mountpoint", volumeName)
-			}
-			if err := run(ctx, 5*time.Minute, "podman", "unshare", "rm", "-rf", "--", mountpoint); err != nil {
-				return fmt.Errorf("clearing volume %s: %w", volumeName, err)
-			}
-			// An empty archive does not recreate the volume directory, so put
-			// the _data directory back before importing.
-			if err := run(ctx, 30*time.Second, "podman", "unshare", "mkdir", "-p", "--", mountpoint); err != nil {
-				return fmt.Errorf("recreating volume directory %s: %w", volumeName, err)
-			}
-		}
-	}
-
-	importCmd := exec.CommandContext(ctx, "podman", "volume", "import", volumeName, "-")
-	importCmd.Stdin = data
-	if err := importCmd.Run(); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("import volume %s: timed out", volumeName)
-		}
-		return fmt.Errorf("import volume %s: %w", volumeName, err)
-	}
-	slog.Debug("volume restored", slog.String("volume", volumeName))
-	return nil
 }
 
 // packZstd tars the entries in tmpDir, in the given order, into an already

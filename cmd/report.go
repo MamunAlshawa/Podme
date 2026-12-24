@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -36,7 +37,7 @@ secrets are redacted, but always review the report before sharing it.`,
 		if reportLines > 2000 {
 			reportLines = 2000
 		}
-		report := buildReport()
+		report := buildReport(cmd.Context())
 		if reportOut == "" {
 			fmt.Print(report)
 			return nil
@@ -81,7 +82,7 @@ func writeReportFile(path, report string) (err error) {
 	return nil
 }
 
-func buildReport() string {
+func buildReport(ctx context.Context) string {
 	var b strings.Builder
 	version := store.CurrentVersion()
 	fmt.Fprintln(&b, "PodmeCli diagnostic report")
@@ -130,6 +131,19 @@ func buildReport() string {
 			b.WriteString("\nInstalled apps: none\n")
 		} else {
 			fmt.Fprintf(&b, "\nInstalled apps: %s\n", strings.Join(names, ", "))
+		}
+	}
+
+	if leftovers, err := store.FindRollbackLeftovers(ctx); err != nil {
+		fmt.Fprintf(&b, "\nLeftover rollback volumes: error: %v\n", err)
+	} else if len(leftovers) > 0 {
+		b.WriteString("\nLeftover rollback volumes from interrupted imports:\n")
+		for _, item := range leftovers {
+			if item.Destination != "" {
+				fmt.Fprintf(&b, "  %s (old copy of %s)\n", item.Volume, item.Destination)
+			} else {
+				fmt.Fprintf(&b, "  %s\n", item.Volume)
+			}
 		}
 	}
 

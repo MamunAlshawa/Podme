@@ -31,7 +31,7 @@ by podman quadlet files, configured with a shared domain.`,
 	Example: `  podmecli install ghost
   podmecli config set-domain example.com
   podmecli backup export`,
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		consoleLevel := slog.LevelInfo
 		if verbose {
 			consoleLevel = slog.LevelDebug
@@ -46,9 +46,26 @@ by podman quadlet files, configured with a shared domain.`,
 		fileLog = loggers.File
 		closeLog = loggers.Close
 		slog.Debug("command started")
+		if skipsPodmanCheck(cmd) {
+			return nil
+		}
+		return store.CheckPodmanVersion(cmd.Context())
 	},
 	SilenceUsage:  true,
 	SilenceErrors: true,
+}
+
+func skipsPodmanCheck(cmd *cobra.Command) bool {
+	if cmd.Parent() == nil {
+		return true
+	}
+	for current := cmd; current != nil; current = current.Parent() {
+		switch current.Name() {
+		case "version", "help":
+			return true
+		}
+	}
+	return false
 }
 
 func Execute() error {

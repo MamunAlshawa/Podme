@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Podme installer for AlmaLinux 10 and Debian 13+ (x86_64).
+# Podme installer for AlmaLinux 10 (x86_64).
 #
-# Installs the runtime packages with dnf or apt, the latest podlet binary, and
-# the PodmeCLI release with its embedded web UI. It then configures the Caddy
+# Installs the runtime packages with dnf, the latest podlet binary, and the
+# PodmeCLI release with its embedded web UI. It then configures the Caddy
 # proxy for your domain and uses firewalld to forward ports 80 and 443 to it.
 #
 # Usage:
@@ -44,7 +44,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-Install Podme on AlmaLinux 10 or Debian 13+ (x86_64).
+Install Podme on AlmaLinux 10 (x86_64) with Podman 6.1 or newer.
 
 Options:
   --domain <domain>        Domain for the apps (for example example.com)
@@ -131,35 +131,37 @@ if [ ! -r /etc/os-release ]; then
 fi
 # shellcheck disable=SC1091
 . /etc/os-release
-PKG_FAMILY=""
 case "${ID:-}" in
 almalinux)
-  [ "${VERSION_ID%%.*}" = "10" ] || die "unsupported AlmaLinux version: ${VERSION_ID:-unknown}; only 10 is supported"
-  PKG_FAMILY=dnf
-  ;;
-debian)
-  debian_major="${VERSION_ID%%.*}"
-  case "$debian_major" in
-  '' | *[!0-9]*) die "unsupported Debian version: ${VERSION_ID:-unknown}; Debian 13 or newer is required" ;;
-  esac
-  [ "$debian_major" -ge 13 ] || die "unsupported Debian version: ${VERSION_ID:-unknown}; Debian 13 or newer is required"
-  PKG_FAMILY=apt
+  [ "${VERSION_ID%%.*}" = "10" ] || die "unsupported AlmaLinux version: ${VERSION_ID:-unknown}; only AlmaLinux 10 is supported"
   ;;
 *)
-  die "unsupported system: ${PRETTY_NAME:-unknown}; only AlmaLinux 10 and Debian 13+ are supported"
+  die "unsupported system: ${PRETTY_NAME:-unknown}; only AlmaLinux 10 is supported"
   ;;
 esac
 [ "$(uname -m)" = "x86_64" ] || die "unsupported architecture: $(uname -m); only x86_64 is supported"
 
 install_deps() {
-  if [ "$PKG_FAMILY" = "apt" ]; then
-    info "Installing packages with apt"
-    sudo apt-get update
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y podman uidmap slirp4netns passt dbus-user-session git zstd unzip curl ca-certificates firewalld tar xz-utils
-    return
-  fi
   info "Installing packages with dnf"
   sudo dnf install -y podman git zstd unzip curl firewalld tar xz
+}
+
+check_podman_version() {
+  local output version major minor rest
+  if ! output="$(podman --version 2>/dev/null)" || [ -z "$output" ]; then
+    die "Podman 6.1 or newer is required; could not determine the installed version"
+  fi
+  version="${output##* }"
+  version="${version#v}"
+  major="${version%%.*}"
+  rest="${version#*.}"
+  minor="${rest%%.*}"
+  case "$major$minor" in
+  '' | *[!0-9]*) die "Podman 6.1 or newer is required; could not parse version: $version" ;;
+  esac
+  if [ "$major" -lt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -lt 1 ]; }; then
+    die "Podman 6.1 or newer is required (found $version)"
+  fi
 }
 
 github_tag() {
@@ -484,6 +486,7 @@ EOF
 
 info "Installing Podme on ${PRETTY_NAME}"
 [ -n "${PODME_DEPS_DONE:-}" ] || install_deps
+check_podman_version
 pin_installer "${ORIGINAL_ARGS[@]}"
 install_podlet
 install_podme
@@ -514,11 +517,7 @@ if [ "$ACTUAL_TLS" = "internal" ]; then
   echo
   info "TLS is internal: browsers warn until the local CA is trusted."
   echo "  $PODME_BIN tls ca --out podme-local-ca.crt"
-  if [ "$PKG_FAMILY" = "apt" ]; then
-    echo "  sudo cp podme-local-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates"
-  else
-    echo "  sudo cp podme-local-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust"
-  fi
+  echo "  sudo cp podme-local-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust"
 elif [ "$ACTUAL_TLS" = "acme" ]; then
   echo
   if ! getent hosts "$DOMAIN" >/dev/null 2>&1; then

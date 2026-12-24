@@ -13,7 +13,8 @@ import (
 var backupCmd = &cobra.Command{
 	Use:   "backup",
 	Short: "Backup and restore Podme volumes",
-	Long:  "Export all Podme volumes to a zstd archive, and restore them from one.",
+	Long: `Export Podme volumes to a zstd archive, and restore them from one. Import
+validates the complete archive before stopping apps or replacing any volume.`,
 }
 
 var backupExportCmd = &cobra.Command{
@@ -35,9 +36,11 @@ omitted, ~/Podme/backup/podme.tar.zst is used.`,
 		}
 		result, err := store.BackupExport(cmd.Context(), dest)
 		if err != nil {
+			reportLeftovers(result.Leftovers)
 			reportStopped(result.Stopped, "exporting")
 			return fmt.Errorf("exporting backup: %w", err)
 		}
+		reportLeftovers(result.Leftovers)
 		if len(result.Volumes) == 0 {
 			fmt.Println("No Podme volumes found to backup.")
 			return nil
@@ -49,6 +52,21 @@ omitted, ~/Podme/backup/podme.tar.zst is used.`,
 		reportStopped(result.Stopped, "exporting")
 		return nil
 	},
+}
+
+func reportLeftovers(items []store.RollbackLeftover) {
+	if len(items) == 0 {
+		return
+	}
+	fmt.Println("\nRollback volumes kept by an interrupted import:")
+	for _, item := range items {
+		if item.Destination != "" {
+			fmt.Printf("  %s (old copy of %s)\n", item.Volume, item.Destination)
+		} else {
+			fmt.Printf("  %s\n", item.Volume)
+		}
+	}
+	fmt.Println("Inspect or remove them explicitly after confirming you no longer need the old data.")
 }
 
 func reportStopped(stopped []string, action string) {
@@ -64,13 +82,22 @@ var backupImportCmd = &cobra.Command{
 	Use:   "import <file>",
 	Short: "Restore Podme volumes from a zstd archive",
 	Long: `Restore Podme volumes and the saved configuration from a zstd archive created
-by 'podmecli backup export'. Volumes that do not yet exist are created before
-importing. Units are not part of a backup: run 'podmecli setup' and reinstall
-the listed apps afterwards, which reattaches their restored volumes.`,
+by 'podmecli backup export'.
+
+The complete archive is validated before apps are stopped. Volume data is then
+staged before idle destination volumes are replaced, with the old volumes kept
+for rollback until the import finishes. Volumes still in use (for example
+Caddy's) cannot be renamed and are merged non-atomically; they may keep old
+files or receive partial new files if the merge is interrupted.
+
+Rollback volumes left by an interrupted import are reported and kept. Units are
+not part of a backup: run 'podmecli setup' and reinstall the listed apps
+afterwards, which reattaches their restored volumes.`,
 	Example: "  podmecli backup import ~/backup.tar.zst",
 	Args:    cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		result, err := store.BackupImport(cmd.Context(), args[0])
+		reportLeftovers(result.Leftovers)
 		if err != nil {
 			reportStopped(result.Stopped, "restoring")
 			return fmt.Errorf("importing backup: %w", err)
