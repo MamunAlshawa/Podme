@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -15,15 +18,22 @@ import (
 const ServeServiceName = "podmecli-serve.service"
 
 // serveServiceActive reports whether the serve user unit is currently active.
-// A missing unit, missing user bus or inactive service is not an error: the
-// CLI and UI upgrade paths simply skip restarting it.
-func serveServiceActive(ctx context.Context) bool {
+// A missing unit or inactive service is not an error; a systemctl/DBus failure
+// is, so an upgrade cannot silently skip restarting an active service.
+func serveServiceActive(ctx context.Context) (bool, error) {
 	out, err := runOut(ctx, 10*time.Second, "systemctl", "--user", "is-active", ServeServiceName)
-	if err != nil {
-		slog.Debug("podmecli-serve is not active", slog.Any("error", err))
-		return false
+	if err == nil {
+		return strings.TrimSpace(string(out)) == "active", nil
 	}
-	return strings.TrimSpace(string(out)) == "active"
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		switch exitErr.ExitCode() {
+		case 3, 4: // inactive/activating/failed, or unit not found
+			slog.Debug("podmecli-serve is not active", slog.Any("error", err))
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("checking whether %s is active: %w", ServeServiceName, err)
 }
 
 // RestartServeService restarts an active podmecli-serve unit. It returns false
@@ -31,7 +41,11 @@ func serveServiceActive(ctx context.Context) bool {
 // the job so a handler running inside the service can return its response
 // first.
 func RestartServeService(ctx context.Context, noWait bool) (bool, error) {
-	if !serveServiceActive(ctx) {
+	active, err := serveServiceActive(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !active {
 		return false, nil
 	}
 	args := []string{"systemctl", "--user", "restart"}
@@ -50,8 +64,20 @@ func RestartServeService(ctx context.Context, noWait bool) (bool, error) {
 func WaitForServeVersion(ctx context.Context, want string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	client := &http.Client{Timeout: 2 * time.Second}
-	url := "http://" + WebUIAddr + "/api/health"
+	roots, err := ServeTLSConfig()
+	if err != nil {
+		return err
+	}
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    roots,
+			ServerName: "127.0.0.1",
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: transport}
+	url := "https://" + WebUIAddr + "/api/health"
 	var lastErr error
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

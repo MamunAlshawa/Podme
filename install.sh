@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Podme installer for AlmaLinux 10 (x86_64).
 #
-# Installs the runtime packages with dnf, the latest podlet binary, and the
+# Installs the runtime packages with dnf, the pinned podlet binary, and the
 # PodmeCLI release with its embedded web UI. It then configures the Caddy
 # proxy for your domain and uses firewalld to forward ports 80 and 443 to it.
 #
@@ -17,6 +17,8 @@ PODME_ZIP_FALLBACK="https://github.com/$PODME_REPO/releases/latest/download/podm
 PODME_BIN="$HOME/.local/bin/podmecli"
 PODLET_REPO="containers/podlet"
 PODLET_ASSET="podlet-x86_64-unknown-linux-gnu.tar.xz"
+PODLET_TAG="v0.3.2"
+PODLET_SHA256="d28975df717ce20374a6dc4176670ce6faf8dcb3ab4af761a39fdd2f863d03f6"
 PODLET_BIN="/usr/local/bin/podlet"
 CADDY_PORT=1212
 CADDY_TLS_PORT=1213
@@ -181,9 +183,32 @@ github_error_reason() {
   esac
 }
 
+# Fetch helpers enforce HTTPS-only redirects, bounded time, and bounded size.
+# All release/download paths go through them.
+curl_https() {
+  curl --fail --silent --show-error --location \
+    --proto '=https' --proto-redir '=https' \
+    --max-redirs 5 --connect-timeout 15 --max-time 300 "$@"
+}
+
+fetch_to() {
+  local url="$1" out="$2" max="$3"
+  curl_https --max-filesize "$max" -o "$out" "$url"
+}
+
+valid_release_tag() {
+  case "$1" in
+  '' | *[!A-Za-z0-9._-]* | .* | -*) return 1 ;;
+  esac
+  return 0
+}
+
 fetch_github_json() {
   local url="$1" response code
-  if ! response="$(curl -sSL -w $'\n%{http_code}' "$url" 2>/dev/null)"; then
+  if ! response="$(curl --fail --silent --show-error --location \
+    --proto '=https' --proto-redir '=https' \
+    --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 2097152 \
+    -w $'\n%{http_code}' "$url" 2>/dev/null)"; then
     warn "could not reach GitHub; check the network" >&2
     return 1
   fi
@@ -194,12 +219,6 @@ fetch_github_json() {
     return 1
   fi
   printf '%s\n' "$response"
-}
-
-latest_podlet_tag() {
-  local json
-  json="$(fetch_github_json "https://api.github.com/repos/$PODLET_REPO/releases/latest")" || return 0
-  github_tag "$json"
 }
 
 podlet_target() {
@@ -213,9 +232,9 @@ podlet_target() {
 }
 
 install_podlet() {
-  local tag installed tmp archive binary target
-  tag="$(latest_podlet_tag)"
-  [ -n "$tag" ] || die "could not resolve the latest podlet release"
+  local tag installed tmp archive binary target got
+  tag="$PODLET_TAG"
+  valid_release_tag "$tag" || die "invalid pinned podlet release tag: $tag"
   target="$(podlet_target)"
 
   if [ -x "$target" ]; then
@@ -224,7 +243,9 @@ install_podlet() {
       info "podlet $installed is already installed at $target"
       return 0
     fi
-    info "Upgrading podlet $installed -> ${tag#v}"
+    if [ -n "$installed" ]; then
+      info "Replacing podlet $installed with pinned $tag"
+    fi
   fi
 
   tmp="$(mktemp -d)"
@@ -232,16 +253,42 @@ install_podlet() {
   archive="$tmp/$PODLET_ASSET"
 
   info "Downloading podlet $tag"
-  curl -fsSL -o "$archive" "https://github.com/$PODLET_REPO/releases/download/$tag/$PODLET_ASSET" ||
+  fetch_to "https://github.com/$PODLET_REPO/releases/download/$tag/$PODLET_ASSET" "$archive" 134217728 ||
     die "failed to download podlet"
-  curl -fsSL -o "$archive.sha256" "https://github.com/$PODLET_REPO/releases/download/$tag/$PODLET_ASSET.sha256" ||
-    die "failed to download the podlet checksum"
+  got="$(sha256sum "$archive" | awk '{print $1}')" || die "could not checksum the podlet archive"
+  [ "$got" = "$PODLET_SHA256" ] || die "podlet checksum does not match the pinned digest"
 
-  (cd "$tmp" && sha256sum -c "$PODLET_ASSET.sha256" >/dev/null) || die "podlet checksum does not match"
+  # Validate archive members before extracting: no traversal, no links, bounded
+  # total uncompressed size, exactly one regular podlet binary.
+  if ! tar -tvJf "$archive" | awk -v max=134217728 '
+    {
+      mode = $1
+      if (mode ~ /^l/ || mode ~ /^h/) exit 1
+      if (mode !~ /^-/) next
+      if ($3 !~ /^[0-9]+$/) exit 1
+      total += $3
+      if (total > max) exit 1
+      name = $0
+      sub(/^([^ ]+ +){5}/, "", name)
+      if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) exit 1
+      base = name
+      sub(/^.*\//, "", base)
+      if (base == "podlet") {
+        found++
+        if ($3 > max) exit 1
+      }
+    }
+    END { if (found != 1) exit 1 }
+  '; then
+    die "invalid podlet archive"
+  fi
 
-  tar -xJf "$archive" -C "$tmp"
+  tar -xJf "$archive" -C "$tmp" --no-same-owner --no-same-permissions ||
+    die "failed to extract the podlet archive"
   binary="$(find "$tmp" -type f -name podlet | head -n 1)"
   [ -n "$binary" ] || die "the podlet archive does not contain a podlet binary"
+  [ ! -L "$binary" ] || die "the podlet binary is a symlink"
+  [ "$(stat -c %s "$binary")" -le 134217728 ] || die "the podlet binary is too large"
 
   if [ -w "$(dirname "$target")" ]; then
     install -m 0755 "$binary" "$target"
@@ -272,8 +319,9 @@ pin_installer() {
 
   tmp="$(mktemp -d)"
   TEMP_DIRS+=("$tmp")
+  valid_release_tag "$tag" || die "invalid release tag: $tag"
   info "Fetching the installer from $tag"
-  curl -fsSL -o "$tmp/install.sh" "https://raw.githubusercontent.com/$PODME_REPO/$tag/install.sh" ||
+  fetch_to "https://raw.githubusercontent.com/$PODME_REPO/$tag/install.sh" "$tmp/install.sh" 1048576 ||
     die "failed to download install.sh from $tag"
 
   PODME_INSTALLER_TAG="$tag" PODME_DEPS_DONE=1 bash "$tmp/install.sh" "$@"
@@ -290,6 +338,7 @@ resolve_podme_release() {
   fi
 
   if [ -n "$tag" ]; then
+    valid_release_tag "$tag" || die "invalid Podme release tag: $tag"
     PODME_VERSION="${tag#v}"
     PODME_ZIP_URL="https://github.com/$PODME_REPO/releases/download/$tag/podme-linux-amd64.zip"
     PODME_SHA_URL="https://github.com/$PODME_REPO/releases/download/$tag/podme-linux-amd64.zip.sha256"
@@ -303,7 +352,7 @@ resolve_podme_release() {
 }
 
 install_podme() {
-  local tmp zip sha binary
+  local tmp zip sha binary member
   tmp="$(mktemp -d)"
   TEMP_DIRS+=("$tmp")
   zip="$tmp/podme-linux-amd64.zip"
@@ -312,12 +361,12 @@ install_podme() {
   resolve_podme_release
 
   info "Downloading Podme"
-  curl -fSL --retry 3 --retry-delay 2 -o "$zip" "$PODME_ZIP_URL" ||
+  curl_https --retry 3 --retry-delay 2 --max-filesize 134217728 -o "$zip" "$PODME_ZIP_URL" ||
     die "failed to download Podme from $PODME_ZIP_URL"
 
   [ -n "$PODME_SHA_URL" ] || die "the Podme release has no checksum URL; refusing to install an unverified archive"
   info "Downloading Podme checksum"
-  curl -fsSL --retry 3 --retry-delay 2 -o "$sha" "$PODME_SHA_URL" ||
+  curl_https --retry 3 --retry-delay 2 --max-filesize 65536 -o "$sha" "$PODME_SHA_URL" ||
     die "failed to download the Podme checksum from $PODME_SHA_URL"
   want="$(awk 'NF { n++; if (n > 1) exit 1; if (length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/ || $2 != "podme-linux-amd64.zip") exit 1; print tolower($1) } END { if (n != 1) exit 1 }' "$sha")" ||
     die "invalid Podme checksum file"
@@ -325,9 +374,26 @@ install_podme() {
   [ "$got" = "$want" ] || die "Podme archive checksum does not match"
   info "Checksum verified"
 
+  # Bound the uncompressed zip contents and reject traversal/symlink members
+  # before extraction.
+  unzip -Z1 "$zip" >"$tmp/zip-members" || die "failed to list the Podme archive"
+  if grep -Eq '^/|(^|/)\.\.(/|$)' "$tmp/zip-members"; then
+    die "invalid path in the Podme archive"
+  fi
+  member="$(awk '{ n++; if ($0 == "podmecli" || $0 ~ /(^|\/)podmecli$/) found++; } END { if (found != 1) exit 1; print n }' "$tmp/zip-members")" ||
+    die "the Podme archive must contain exactly one podmecli binary"
+  [ -n "$member" ] || die "the Podme archive is empty"
+  if ! unzip -l "$zip" | awk 'NR > 3 && NF >= 4 && $1 ~ /^[0-9]+$/ { total += $1; if (total > 134217728) exit 1 } END { if (total > 134217728) exit 1 }'; then
+    die "the Podme archive expands beyond the size limit"
+  fi
+  if unzip -Z -v "$zip" 2>/dev/null | grep -Eq 'Unix file attributes.*lrwx|symbolic link'; then
+    die "the Podme archive contains a symlink"
+  fi
   unzip -o -q "$zip" -d "$tmp" || die "failed to extract the Podme archive"
   binary="$(find "$tmp" -type f -name podmecli | head -n 1)"
   [ -n "$binary" ] || die "the Podme archive does not contain a podmecli binary"
+  [ ! -L "$binary" ] || die "the podmecli binary is a symlink"
+  [ "$(stat -c %s "$binary")" -le 134217728 ] || die "the podmecli binary is too large"
 
   mkdir -p "$(dirname "$PODME_BIN")"
   install -m 0755 "$binary" "$PODME_BIN"
@@ -452,6 +518,7 @@ ensure_ui_password() {
 
 install_web_ui() {
   local unit="$HOME/.config/systemd/user/podmecli-serve.service" attempt
+  local ca="$HOME/.config/podme/caddy/run/ui-ca.crt"
 
   info "Installing the Podme web UI service"
   mkdir -p "$(dirname "$unit")"
@@ -476,7 +543,9 @@ EOF
   systemctl --user restart podmecli-serve.service
 
   for attempt in $(seq 1 20); do
-    curl -fsS -o /dev/null "http://127.0.0.1:8090/api/health" 2>/dev/null && return 0
+    if [ -r "$ca" ] && curl --fail --silent --show-error --noproxy '*' --cacert "$ca" -o /dev/null "https://127.0.0.1:8090/api/health" 2>/dev/null; then
+      return 0
+    fi
     sleep 1
   done
 

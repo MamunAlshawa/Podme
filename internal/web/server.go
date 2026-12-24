@@ -8,9 +8,11 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -20,15 +22,30 @@ import (
 	"github.com/labstack/echo/v5/middleware"
 )
 
-// DefaultAddr keeps the UI on loopback; caddy publishes it at the bare domain.
-// Signing in does not make it safe to expose the password over plain HTTP on
-// another port, so binding elsewhere stays an explicit opt-in.
+// DefaultAddr is the loopback address Caddy proxies to over authenticated TLS.
 const DefaultAddr = store.WebUIAddr
 
-// Serve runs the API and UI until ctx is cancelled.
+// Serve runs the API and UI until ctx is cancelled. The listener is HTTPS with
+// a Podme-generated certificate so Caddy can authenticate the loopback backend
+// and a local user who preempts the port cannot receive the login password.
 func Serve(ctx context.Context, addr string) error {
 	if addr == "" {
 		addr = DefaultAddr
+	}
+	if err := store.EnsureServeTLS(); err != nil {
+		return err
+	}
+	certPath, keyPath, err := store.ServeTLSCertificateFiles()
+	if err != nil {
+		return err
+	}
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return fmt.Errorf("reading the UI TLS certificate: %w", err)
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return fmt.Errorf("reading the UI TLS key: %w", err)
 	}
 
 	e := echo.New()
@@ -40,6 +57,7 @@ func Serve(ctx context.Context, addr string) error {
 	e.Use(middleware.RequestID())
 	e.Use(requestLogger())
 	e.Use(sameOriginGuard)
+	e.Use(securityHeaders)
 
 	resourceCtx, stopResources := context.WithCancel(ctx)
 	defer stopResources()
@@ -60,7 +78,7 @@ func Serve(ctx context.Context, addr string) error {
 			s.IdleTimeout = 2 * time.Minute
 			return nil
 		},
-	}.Start(ctx, e)
+	}.StartTLS(ctx, e, certPEM, keyPEM)
 }
 
 // IsLoopback reports whether addr binds only to the local machine.
@@ -121,7 +139,7 @@ func httpErrorHandler(c *echo.Context, err error) {
 			message = appErr.App + ": " + cmdErr.Brief()
 		}
 		slog.Error("system command failed",
-			slog.String("error", err.Error()),
+			slog.String("error", store.RedactSensitive(err.Error())),
 			slog.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
 			slog.String("method", c.Request().Method),
 			slog.String("path", c.Request().URL.Path))
@@ -140,7 +158,7 @@ func httpErrorHandler(c *echo.Context, err error) {
 
 	requestID := c.Response().Header().Get(echo.HeaderXRequestID)
 	if code == http.StatusInternalServerError {
-		slog.Error("request failed", slog.String("error", err.Error()), slog.String("request_id", requestID))
+		slog.Error("request failed", slog.String("error", store.RedactSensitive(err.Error())), slog.String("request_id", requestID))
 	}
 	body := errorBody{Error: message, RequestID: requestID}
 	if jsonErr := c.JSON(code, body); jsonErr != nil {
@@ -174,6 +192,23 @@ func sameOriginGuard(next echo.HandlerFunc) echo.HandlerFunc {
 	}
 }
 
+// securityHeaders hardens both Caddy-proxied and direct serve responses so a
+// local/SSH-forwarded UI gets the same baseline as the public site.
+func securityHeaders(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		header := c.Response().Header()
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "same-origin")
+		header.Set("Content-Security-Policy", store.UIContentSecurityPolicy())
+		if strings.HasPrefix(c.Request().URL.Path, "/api/") {
+			header.Set("Cache-Control", "no-store")
+			header.Set("Pragma", "no-cache")
+		}
+		return next(c)
+	}
+}
+
 // requestLogger writes one line per request. The level follows the status, so a
 // binary at the production warn level reports failures only, while -v shows the
 // whole stream.
@@ -190,6 +225,11 @@ func requestLogger() echo.MiddlewareFunc {
 		// status after store errors are mapped to 4xx/5xx codes.
 		HandleError: true,
 		LogValuesFunc: func(c *echo.Context, v middleware.RequestLoggerValues) error {
+			// Health/status polling by unauthenticated clients must not let an
+			// attacker rotate the diagnostic log or flood disk.
+			if (v.URIPath == "/api/health" || v.URIPath == "/api/auth/status") && v.Status < 400 {
+				return nil
+			}
 			level := slog.LevelInfo
 			switch {
 			case v.Status >= 500:
@@ -208,7 +248,7 @@ func requestLogger() echo.MiddlewareFunc {
 				slog.String("user_agent", v.UserAgent),
 			}
 			if v.Error != nil {
-				attrs = append(attrs, slog.String("error", v.Error.Error()))
+				attrs = append(attrs, slog.String("error", store.RedactSensitive(v.Error.Error())))
 			}
 			slog.LogAttrs(c.Request().Context(), level, "request", attrs...)
 			return nil

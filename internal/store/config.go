@@ -97,14 +97,20 @@ func updateConfig(fn func(*Config) error) error {
 }
 
 func ResolveDomain(flag string) (string, error) {
-	if flag != "" {
-		return flag, nil
+	domain := flag
+	if domain == "" {
+		cfg, err := loadConfig()
+		if err != nil {
+			return "", err
+		}
+		domain = cfg.Domain
 	}
-	cfg, err := loadConfig()
-	if err != nil {
-		return "", err
+	if domain != "" {
+		if err := validateDomain(domain); err != nil {
+			return "", err
+		}
 	}
-	return cfg.Domain, nil
+	return domain, nil
 }
 
 // ErrTimezoneRequired is returned when an app would be created before the

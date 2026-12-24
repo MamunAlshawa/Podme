@@ -27,6 +27,7 @@ app to move it.`,
 }
 
 var setEnvSpecs []string
+var setEnvFile string
 
 var setEnvCmd = &cobra.Command{
 	Use:   "set-env <app>",
@@ -41,10 +42,10 @@ be edited.`,
   podmecli config set-env karakeep --env OPENAI_API_KEY=sk-...`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(setEnvSpecs) == 0 {
-			return fmt.Errorf("at least one --env KEY=value is required")
+		if len(setEnvSpecs) == 0 && setEnvFile == "" {
+			return fmt.Errorf("at least one --env KEY=value or --env-file is required")
 		}
-		env, err := store.ParseEnvArgs(setEnvSpecs)
+		env, err := parseEnvFlags(setEnvSpecs, setEnvFile)
 		if err != nil {
 			return err
 		}

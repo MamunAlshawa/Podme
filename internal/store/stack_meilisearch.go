@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +16,32 @@ import (
 	"github.com/MamunAlshawa/PodmeCli/internal/envtoken"
 )
 
-const meiliAppKeyEnv = "__meilisearch_key"
+const (
+	meiliAppKeyEnv    = "__meilisearch_key"
+	meiliKeyNamePref  = "podme-"
+	meiliKeyDescr     = "Per-app key managed by PodmeCli"
+	meiliKeysPageSize = 100
+	meiliKeysMaxPages = 20
+)
+
+var meiliKeyUID = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+type meiliKeyInfo struct {
+	UID         string   `json:"uid"`
+	Key         string   `json:"key"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Actions     []string `json:"actions"`
+	Indexes     []string `json:"indexes"`
+	ExpiresAt   *string  `json:"expiresAt"`
+}
+
+type meiliKeysPage struct {
+	Results []meiliKeyInfo `json:"results"`
+	Total   int            `json:"total"`
+	Offset  int            `json:"offset"`
+	Limit   int            `json:"limit"`
+}
 
 func meilisearchDSN(_ stackCreds) string {
 	return "http://meilisearch:7700"
@@ -45,24 +73,22 @@ func waitForMeilisearch(ctx context.Context) error {
 	})
 }
 
-// meilisearchActions are the index/document APIs apps use. Key management,
-// dumps, snapshots, metrics, network and experimental endpoints stay with the
-// master key, so an app cannot create keys or export the shared service.
-var meilisearchActions = []string{
-	"search",
-	"documents.*",
-	"indexes.*",
-	"settings.*",
-	"tasks.*",
-	"stats.get",
-	"version",
-	"chatCompletions",
-	"chats.*",
-	"chatsSettings.*",
-}
-
 func meilisearchMasterKey() (string, error) {
 	return stackAppValue(dbservice.Meilisearch, "MEILI_MASTER_KEY")
+}
+
+func meilisearchScope(app string) (dbservice.MeilisearchScope, error) {
+	meta, err := storeMeta(app)
+	if err != nil {
+		return dbservice.MeilisearchScope{}, err
+	}
+	if meta.Meilisearch == nil {
+		return dbservice.MeilisearchScope{}, fmt.Errorf("%s has no Meilisearch index/action declaration; run 'podmecli update' to refresh the store", app)
+	}
+	if err := dbservice.ValidateMeilisearchScope(meta.Meilisearch); err != nil {
+		return dbservice.MeilisearchScope{}, fmt.Errorf("%s: %w; run 'podmecli update' to refresh the store", app, err)
+	}
+	return *meta.Meilisearch, nil
 }
 
 func meiliExec(ctx context.Context, timeout time.Duration, master, key string, stdin io.Reader, script string) ([]byte, error) {
@@ -86,28 +112,53 @@ func meiliExec(ctx context.Context, timeout time.Duration, master, key string, s
 	}, args...)
 }
 
-func meilisearchKeyValid(ctx context.Context, key string) (bool, error) {
-	out, err := meiliExec(ctx, 30*time.Second, "", key, nil,
-		`curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $PODME_MEILI_KEY" http://127.0.0.1:7700/indexes`)
-	if err != nil {
-		return false, fmt.Errorf("checking meilisearch key: %w", err)
+func listMeilisearchKeys(ctx context.Context, master string) ([]meiliKeyInfo, error) {
+	var all []meiliKeyInfo
+	for page := 0; page < meiliKeysMaxPages; page++ {
+		offset := page * meiliKeysPageSize
+		script := fmt.Sprintf(
+			`curl -fsS -H "Authorization: Bearer $PODME_MEILI_MASTER" "http://127.0.0.1:7700/keys?limit=%d&offset=%d"`,
+			meiliKeysPageSize, offset)
+		out, err := meiliExec(ctx, 30*time.Second, master, "", nil, script)
+		if err != nil {
+			return nil, fmt.Errorf("listing meilisearch keys: %w", err)
+		}
+		var parsed meiliKeysPage
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			return nil, fmt.Errorf("listing meilisearch keys: invalid response")
+		}
+		if len(parsed.Results) == 0 {
+			break
+		}
+		all = append(all, parsed.Results...)
+		if len(all) >= parsed.Total || len(parsed.Results) < meiliKeysPageSize {
+			break
+		}
 	}
-	switch strings.TrimSpace(string(out)) {
-	case "200":
-		return true, nil
-	case "401", "403":
-		return false, nil
-	default:
-		return false, fmt.Errorf("checking meilisearch key: unexpected HTTP status %q", strings.TrimSpace(string(out)))
-	}
+	return all, nil
 }
 
-func createMeilisearchKey(ctx context.Context, app, master string) (string, error) {
+func meiliKeysMatch(k meiliKeyInfo, app string, scope dbservice.MeilisearchScope) bool {
+	if k.Name != meiliKeyNamePref+app || k.Description != meiliKeyDescr || k.ExpiresAt != nil {
+		return false
+	}
+	actions := slices.Clone(k.Actions)
+	indexes := slices.Clone(k.Indexes)
+	wantActions := slices.Clone(scope.Actions)
+	wantIndexes := slices.Clone(scope.Indexes)
+	slices.Sort(actions)
+	slices.Sort(indexes)
+	slices.Sort(wantActions)
+	slices.Sort(wantIndexes)
+	return slices.Equal(actions, wantActions) && slices.Equal(indexes, wantIndexes)
+}
+
+func createMeilisearchKey(ctx context.Context, app, master string, scope dbservice.MeilisearchScope) (string, error) {
 	body, err := json.Marshal(map[string]any{
-		"name":        "podme-" + app,
-		"description": "Per-app key managed by PodmeCli",
-		"actions":     meilisearchActions,
-		"indexes":     []string{"*"},
+		"name":        meiliKeyNamePref + app,
+		"description": meiliKeyDescr,
+		"actions":     scope.Actions,
+		"indexes":     scope.Indexes,
 		"expiresAt":   nil,
 	})
 	if err != nil {
@@ -128,6 +179,19 @@ func createMeilisearchKey(ctx context.Context, app, master string) (string, erro
 		return "", fmt.Errorf("meilisearch returned an empty key")
 	}
 	return response.Key, nil
+}
+
+func deleteMeilisearchKey(ctx context.Context, master, uid string) error {
+	if !meiliKeyUID.MatchString(uid) {
+		return fmt.Errorf("invalid meilisearch key uid")
+	}
+	script := fmt.Sprintf(
+		`code=$(curl -sS -o /dev/null -w '%%{http_code}' -X DELETE -H "Authorization: Bearer $PODME_MEILI_MASTER" "http://127.0.0.1:7700/keys/%s"); case "$code" in 200|204|404) exit 0;; *) echo "unexpected HTTP status $code" >&2; exit 1;; esac`,
+		uid)
+	if _, err := meiliExec(ctx, 30*time.Second, master, "", nil, script); err != nil {
+		return fmt.Errorf("deleting meilisearch key: %w", err)
+	}
+	return nil
 }
 
 func saveMeilisearchAppKey(app, key string) error {
@@ -169,6 +233,18 @@ func saveMeilisearchAppKey(app, key string) error {
 }
 
 func provisionMeilisearch(ctx context.Context, app string, _ stackCreds) error {
+	scope, err := meilisearchScope(app)
+	if err != nil {
+		return err
+	}
+	master, err := meilisearchMasterKey()
+	if err != nil {
+		return err
+	}
+	keys, err := listMeilisearchKeys(ctx, master)
+	if err != nil {
+		return err
+	}
 	cfg, err := loadAppConfig(app)
 	if err != nil {
 		return err
@@ -178,21 +254,92 @@ func provisionMeilisearch(ctx context.Context, app string, _ stackCreds) error {
 		existing = cfg.Env[meiliAppKeyEnv]
 	}
 	if existing != "" {
-		valid, err := meilisearchKeyValid(ctx, existing)
-		if err != nil {
-			return err
+		for _, key := range keys {
+			if key.Key == existing && meiliKeysMatch(key, app, scope) {
+				return saveMeilisearchAppKey(app, existing)
+			}
 		}
-		if valid {
-			return saveMeilisearchAppKey(app, existing)
+	}
+	for _, key := range keys {
+		if meiliKeysMatch(key, app, scope) {
+			return saveMeilisearchAppKey(app, key.Key)
 		}
+	}
+	key, err := createMeilisearchKey(ctx, app, master, scope)
+	if err != nil {
+		return err
+	}
+	return saveMeilisearchAppKey(app, key)
+}
+
+func meiliStoredKey(app string) string {
+	cfg, err := loadAppConfig(app)
+	if err != nil || cfg.Env == nil {
+		return ""
+	}
+	return cfg.Env[meiliAppKeyEnv]
+}
+
+func hasStaleMeilisearchKeys(ctx context.Context, app string) (bool, error) {
+	meta, err := storeMeta(app)
+	if err != nil {
+		return false, err
+	}
+	if meta.Meilisearch == nil {
+		return false, nil
+	}
+	current := meiliStoredKey(app)
+	if current == "" {
+		return false, nil
+	}
+	master, err := meilisearchMasterKey()
+	if err != nil {
+		return false, err
+	}
+	keys, err := listMeilisearchKeys(ctx, master)
+	if err != nil {
+		return false, err
+	}
+	for _, key := range keys {
+		if key.Name == meiliKeyNamePref+app && key.Description == meiliKeyDescr && key.Key != current {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func revokeStaleMeilisearchKeys(ctx context.Context, app string) error {
+	meta, err := storeMeta(app)
+	if err != nil {
+		return err
+	}
+	if meta.Meilisearch == nil {
+		return nil
+	}
+	current := meiliStoredKey(app)
+	if current == "" {
+		return nil
 	}
 	master, err := meilisearchMasterKey()
 	if err != nil {
 		return err
 	}
-	key, err := createMeilisearchKey(ctx, app, master)
+	keys, err := listMeilisearchKeys(ctx, master)
 	if err != nil {
 		return err
 	}
-	return saveMeilisearchAppKey(app, key)
+	var errs []error
+	for _, key := range keys {
+		if key.Name != meiliKeyNamePref+app || key.Description != meiliKeyDescr || key.Key == current {
+			continue
+		}
+		if key.UID == "" {
+			errs = append(errs, fmt.Errorf("stale meilisearch key has no uid"))
+			continue
+		}
+		if err := deleteMeilisearchKey(ctx, master, key.UID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

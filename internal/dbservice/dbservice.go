@@ -1,10 +1,3 @@
-// Package dbservice defines the shared services Podme supports.
-//
-// There is exactly one shared store app per supported service. Every app that
-// needs a shared service gets its own credentials inside that service instead
-// of running its own database/search server. storegen validates the catalogue
-// against this list and store provisions through the matching service app, so
-// both stay in sync.
 package dbservice
 
 import (
@@ -17,23 +10,30 @@ const (
 	MariaDB     = "mariadb"
 	Postgres    = "postgres"
 	Mongo       = "mongo"
-	Redis       = "redis"
 	Valkey      = "valkey"
 	Meilisearch = "meilisearch"
 )
 
-// Shared lists the one shared service app per supported service. MySQL is
-// deliberately absent: every MySQL-protocol app uses MariaDB.
-var Shared = []string{MariaDB, Postgres, Mongo, Redis, Valkey, Meilisearch}
+// Valkey logical database budget: database 0 is reserved for legacy data and
+// admin use; apps allocate from 1 through ValkeyDatabases-1.
+const ValkeyDatabases = 64
+const ValkeyFirstDatabase = 1
+const ValkeyLastDatabase = ValkeyDatabases - 1
 
-// Images maps each shared service app to the image basenames it may run.
-var Images = map[string][]string{
-	MariaDB:     {"mariadb", "mariadb-server"},
-	Postgres:    {"postgres", "postgresql", "pgvector"},
-	Mongo:       {"mongo", "mongodb"},
-	Redis:       {"redis"},
-	Valkey:      {"valkey"},
-	Meilisearch: {"meilisearch"},
+// Shared lists the one shared service app per supported service. MySQL is
+// deliberately absent: every MySQL-protocol app uses MariaDB. Redis is no
+// longer shared; its former apps use Valkey logical databases.
+var Shared = []string{MariaDB, Postgres, Mongo, Valkey, Meilisearch}
+
+// Repositories maps each shared service app to the exact image repositories it
+// may run. A basename match is not enough: an attacker-controlled registry
+// using the same image name must never receive service credentials/volumes.
+var Repositories = map[string][]string{
+	MariaDB:     {"lscr.io/linuxserver/mariadb"},
+	Postgres:    {"docker.io/pgvector/pgvector"},
+	Mongo:       {"docker.io/library/mongo"},
+	Valkey:      {"docker.io/valkey/valkey"},
+	Meilisearch: {"docker.io/getmeili/meilisearch"},
 }
 
 // AuthSources maps a shared service to its authSource token, for engines where
@@ -56,15 +56,39 @@ var DataPaths = []string{
 	"/var/lib/redis", "/var/lib/valkey", "/data/db", "/meili_data",
 }
 
+// PostgresExtensionAllowlist is the set of extensions catalog apps may ask the
+// shared Postgres provisioner to install as superuser. Anything outside this
+// vetted list is rejected by both storegen and the runtime.
+var PostgresExtensionAllowlist = []string{
+	"cube",
+	"earthdistance",
+	"pg_trgm",
+	"unaccent",
+	"uuid-ossp",
+	"vector",
+}
+
+// PostgresExtensionDependencies makes ordering explicit so CASCADE is not
+// needed when an extension depends on another allowlisted extension.
+var PostgresExtensionDependencies = map[string][]string{
+	"earthdistance": {"cube"},
+}
+
 // IsShared reports whether name is a supported shared service app.
 func IsShared(name string) bool {
 	return slices.Contains(Shared, name)
 }
 
-// ImageMatches reports whether a shared service may run an image with the
-// given basename.
-func ImageMatches(service, imageBase string) bool {
-	return slices.Contains(Images[service], imageBase)
+// SupportsSecondDatabase reports whether a shared service can allocate a
+// second logical database for one app (NetBox tasks/cache).
+func SupportsSecondDatabase(service string) bool {
+	return service == Valkey
+}
+
+// RepositoryMatches reports whether service may run an image whose repository
+// is exactly one of its allowlisted repositories.
+func RepositoryMatches(service, repository string) bool {
+	return slices.Contains(Repositories[service], repository)
 }
 
 // IsServerImage reports whether an image basename is a database server that

@@ -35,12 +35,16 @@ const (
 
 	defaultCaddyBind = "127.0.0.1"
 
-	// WebUIAddr is where 'podmecli serve' listens. Caddy publishes it at the
-	// bare domain so the UI is reachable without exposing the API port.
-	// Keep webUIPort in step with this address.
+	// WebUIAddr is where 'podmecli serve' listens on loopback. The backend is
+	// HTTPS with a Podme-generated certificate so Caddy authenticates it and a
+	// local user who preempts the port cannot capture the password.
 	WebUIAddr = "127.0.0.1:8090"
 
 	webUIPort = ports.WebUI
+
+	// ClientIPHeader is set by Caddy from the real remote address and only
+	// trusted by podmecli serve for loopback connections.
+	ClientIPHeader = "X-Podme-Client-IP"
 )
 
 const (
@@ -62,6 +66,7 @@ const caddyFileTemplate = `{
 		-Server
 		-X-Powered-By
 		-Alt-Svc
+		-Via
 	}
 	respond "no route for this host" 404
 }
@@ -70,12 +75,22 @@ const caddyFileTemplate = `{
 import %[4]s/*.caddy
 `
 
+// uiCSP is the UI Content Security Policy. Nuxt's static export uses inline
+// bootstrap scripts/styles, so unsafe-inline remains necessary there; inline
+// event-handler attributes are still blocked and forms may only post same-site.
+const uiCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+// UIContentSecurityPolicy returns the policy shared by Caddy and direct serve.
+func UIContentSecurityPolicy() string {
+	return uiCSP
+}
+
 // uiHeaders harden the web UI. App sites keep their own headers, because an
 // app may legitimately need inline scripts or framing.
 const uiHeaders = `		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "same-origin"
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+		Content-Security-Policy "` + uiCSP + `"
 `
 
 // dnsLabelPattern matches one DNS label; app names and domain labels both

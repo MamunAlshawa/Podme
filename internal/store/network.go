@@ -20,6 +20,9 @@ const (
 	appNetworkOptions = "isolate=strict"
 )
 
+// legacySharedServices are shared-service apps from before the Redis removal.
+var legacySharedServices = []string{"redis"}
+
 // appNetworkName returns the Podman network owned by one app pod.
 func appNetworkName(app string) (string, error) {
 	if err := validateAppName(app); err != nil {
@@ -505,6 +508,9 @@ func syncRequiredServices(ctx context.Context, requires []string, extra []string
 			continue
 		}
 		seen[service] = true
+		if slices.Contains(legacySharedServices, service) {
+			continue
+		}
 		if _, ok := stackServices[service]; !ok {
 			errs = append(errs, fmt.Errorf("unknown shared service %s", service))
 			continue
@@ -570,7 +576,8 @@ func removeAppNetwork(ctx context.Context, app string) error {
 // that still use it.
 func purgeAppNetworks(ctx context.Context) error {
 	var errs []error
-	for _, service := range dbservice.Shared {
+	services := append(slices.Clone(dbservice.Shared), legacySharedServices...)
+	for _, service := range services {
 		podFile, err := appPodFileName(service)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("locating the %s pod unit: %w", service, err))

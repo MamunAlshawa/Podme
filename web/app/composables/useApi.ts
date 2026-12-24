@@ -39,6 +39,14 @@ export interface PodmeUpdateResult {
   version?: string
   from?: string
   to?: string
+  restart?: string
+}
+
+export interface PodmeUpdateStatus {
+  state: string
+  from?: string
+  to?: string
+  message?: string
 }
 
 export interface RollbackLeftover {
@@ -172,6 +180,7 @@ export function useApi() {
     checkPodmeUpdate: () => call<PodmeUpdate>('/api/podme/check'),
     upgradePodme: () =>
       call<PodmeUpdateResult>('/api/podme/update', { method: 'POST' }),
+    podmeUpdateStatus: () => call<PodmeUpdateStatus>('/api/podme/update/status'),
     backupExport: (path?: string) =>
       call<{
         volumes: number

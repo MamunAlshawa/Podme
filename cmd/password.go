@@ -84,6 +84,36 @@ func setInitialPassword() error {
 	return nil
 }
 
+var changePasswordCmd = &cobra.Command{
+	Use:   "change-password",
+	Short: "Change the web UI password and sign out all sessions",
+	Long: `Choose a new password for the Podme web UI.
+
+The password is read from the terminal without echo. Changing it rehashes the
+password, rotates the session signing secret, and increments the session
+version so every existing browser cookie stops working. If you are locked out,
+delete ~/.config/podme/auth.json and run 'podmecli config set-password' again.`,
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		set, err := store.PasswordSet()
+		if err != nil {
+			return err
+		}
+		if !set {
+			return fmt.Errorf("no web UI password is set; run 'podmecli config set-password' first")
+		}
+		password, err := promptNewPassword()
+		if err != nil {
+			return err
+		}
+		if err := store.ChangePassword(password); err != nil {
+			return err
+		}
+		fmt.Println("Web UI password changed. All existing sessions were signed out.")
+		return nil
+	},
+}
+
 var setPasswordCmd = &cobra.Command{
 	Use:   "set-password",
 	Short: "Set the web UI password",

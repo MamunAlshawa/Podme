@@ -4,12 +4,11 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
-)
 
-var postgresExtensionName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+	"github.com/MamunAlshawa/PodmeCli/internal/dbservice"
+)
 
 // postgresDSN is the postgres:// URL form of an app's credentials.
 func postgresDSN(c stackCreds) string {
@@ -96,10 +95,10 @@ func provisionPostgresExtensions(ctx context.Context, app, database string) erro
 		return err
 	}
 	meta := ReadAppMeta(filepath.Join(storeDir, app))
-	for _, ext := range meta.PostgresExtensions {
-		if !postgresExtensionName.MatchString(ext) {
-			return fmt.Errorf("invalid postgres extension name %q for %s", ext, app)
-		}
+	if err := dbservice.ValidatePostgresExtensions(meta.PostgresExtensions); err != nil {
+		return fmt.Errorf("%s: %w", app, err)
+	}
+	for _, ext := range dbservice.OrderPostgresExtensions(meta.PostgresExtensions) {
 		out, err := postgresPSQL(ctx, database,
 			fmt.Sprintf("SELECT COALESCE(installed_version, ''), default_version FROM pg_available_extensions WHERE name = '%s'", ext), true)
 		if err != nil {
@@ -112,7 +111,7 @@ func provisionPostgresExtensions(ctx context.Context, app, database string) erro
 		installed, available := fields[0], fields[1]
 		switch {
 		case installed == "":
-			if _, err := postgresPSQL(ctx, database, fmt.Sprintf(`CREATE EXTENSION IF NOT EXISTS "%s" CASCADE`, ext), false); err != nil {
+			if _, err := postgresPSQL(ctx, database, fmt.Sprintf(`CREATE EXTENSION IF NOT EXISTS "%s"`, ext), false); err != nil {
 				return fmt.Errorf("creating postgres extension %s for %s: %w", ext, app, err)
 			}
 		case installed != available:

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/MamunAlshawa/PodmeCli/internal/validate"
 )
 
 // EnvFieldSlot is an editable app variable with its current effective value.
@@ -89,8 +91,8 @@ func validateEditableEnv(app string, meta AppMeta, env map[string]string) error 
 		if strings.HasPrefix(key, internalEnvPrefix) {
 			return invalid(fmt.Errorf("env key %q is reserved", key))
 		}
-		if strings.ContainsAny(value, "\r\n\x00") {
-			return invalid(fmt.Errorf("env %s must be a single line of text", key))
+		if err := validate.EnvValue(value); err != nil {
+			return invalid(fmt.Errorf("env %s: %w", key, err))
 		}
 		if _, ok := fields[key]; ok {
 			continue
@@ -174,6 +176,9 @@ func UpdateAppEnv(ctx context.Context, app string, env map[string]string) error 
 		return appErr(app, err)
 	}
 	err = saveEditableEnvUnlocked(app, meta, env)
+	if err == nil {
+		err = resolveEnvTokens(app, domain)
+	}
 	unlock()
 	if err != nil {
 		return appErr(app, err)
@@ -195,9 +200,19 @@ func UpdateAppEnv(ctx context.Context, app string, env map[string]string) error 
 	if err != nil {
 		return appErr(app, err)
 	}
+	unlock, err = lockStore()
+	if err != nil {
+		return appErr(app, err)
+	}
+	defer unlock()
 	if wasActive {
 		if err := systemctlAction(ctx, app, "restart"); err != nil {
 			return appErr(app, fmt.Errorf("updated, but failed to restart: %w", err))
+		}
+	}
+	if meta.Meilisearch != nil {
+		if err := revokeStaleMeilisearchKeys(ctx, app); err != nil {
+			return appErr(app, fmt.Errorf("updated, but failed to revoke the previous Meilisearch key: %w", err))
 		}
 	}
 	return nil

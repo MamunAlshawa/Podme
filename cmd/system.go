@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/MamunAlshawa/PodmeCli/internal/store"
 	"github.com/MamunAlshawa/PodmeCli/internal/web"
@@ -74,23 +76,43 @@ var serveCmd = &cobra.Command{
 The API is internal to the UI and requires a password session. When no password
 is configured, serve prompts for one on a terminal before listening; a service
 without a terminal refuses to start so setup is never exposed over HTTP. The
-server binds to loopback by default: a password sent over plain HTTP is
-readable by anyone on the network. Bind elsewhere with --addr only behind your
-own TLS proxy.`,
+backend listens on loopback with a Podme-generated TLS certificate; Caddy trusts
+only that certificate, so another local user cannot preempt the port and capture
+the password or spoof health checks. Use --addr only for local development.`,
 	Example: `  podmecli serve
-  podmecli serve --addr 127.0.0.1:9000`,
+  podmecli serve --addr 127.0.0.1:8090`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if !web.IsLoopback(serveAddr) {
-			fmt.Fprintf(os.Stderr, "warning: %s is not a loopback address; the password crosses the network in clear HTTP\n", serveAddr)
+			fmt.Fprintf(os.Stderr, "warning: %s is not a loopback address; the TLS backend should stay on loopback behind Caddy\n", serveAddr)
 		}
 		if err := setInitialPassword(); err != nil {
 			return fmt.Errorf("no web UI password is set; run 'podmecli config set-password' from a terminal, then restart the server: %w", err)
 		}
-		fmt.Printf("Podme web UI: http://%s\n", serveAddr)
+		fmt.Printf("Podme web UI: https://%s (TLS backend; Caddy serves https://%s/)\n", serveAddr, configuredDomainOr("your domain"))
 		return web.Serve(cmd.Context(), serveAddr)
 	},
 }
+
+func rollbackUpgrade(current, target string, cause error) error {
+	if err := store.RollbackRelease(); err != nil {
+		return fmt.Errorf("failed to activate %s (%v) and rollback failed: %w", target, cause, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if _, err := store.RestartServeService(ctx, false); err != nil {
+		return fmt.Errorf("failed to activate %s (%v); restored %s but restarting the service failed: %w", target, cause, current, err)
+	}
+	return fmt.Errorf("failed to activate %s (%v); restored %s", target, cause, current)
+}
+
+func configuredDomainOr(fallback string) string {
+	if domain, ok := store.Domain(); ok {
+		return domain
+	}
+	return fallback
+}
+
 var versionCmd = &cobra.Command{
 	Use:     "version",
 	Short:   "Show the PodmeCli version",
@@ -143,11 +165,11 @@ the command waits for it to report the new version.`,
 		}
 		restarted, err := store.RestartServeService(cmd.Context(), false)
 		if err != nil {
-			return fmt.Errorf("updated to %s, but %w", release.Version, err)
+			return rollbackUpgrade(current, release.Version, err)
 		}
 		if restarted {
 			if err := store.WaitForServeVersion(cmd.Context(), release.Version); err != nil {
-				return fmt.Errorf("updated to %s, but %w", release.Version, err)
+				return rollbackUpgrade(current, release.Version, err)
 			}
 			fmt.Printf("Updated to %s. Restarted podmecli-serve.\n", release.Version)
 			return nil

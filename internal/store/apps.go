@@ -52,7 +52,9 @@ func ReadAppIcon(app string) ([]byte, string, error) {
 		return nil, "", appErr(app, fs.ErrNotExist)
 	}
 	if !bytes.HasPrefix(icon, []byte("\x89PNG\r\n\x1a\n")) {
-		return nil, "", appErr(app, errors.New("icon.png is not a PNG image"))
+		// Non-PNG store assets are treated as missing so the API returns a
+		// safe 404 and the UI falls back to its generic icon.
+		return nil, "", appErr(app, fs.ErrNotExist)
 	}
 	return icon, "image/png", nil
 }

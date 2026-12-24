@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -18,7 +19,7 @@ import (
 var Generators = []string{"base64-32", "base64-raw-32", "base32", "hex32", "hex64", "hex128", "password"}
 
 // StackFields are the values @stack:<service>.<field> resolves to.
-var StackFields = []string{"host", "port", "database", "user", "password", "url", "authsource"}
+var StackFields = []string{"host", "port", "database", "database2", "user", "password", "url", "authsource"}
 
 // Kind says what a token derives its value from.
 type Kind int
@@ -60,23 +61,23 @@ func Parse(value string) (Token, error) {
 	case strings.HasPrefix(value, "@url/"):
 		suffix := strings.TrimPrefix(value, "@url")
 		if strings.ContainsAny(suffix, " \t\r\n") {
-			return Token{}, fmt.Errorf("url suffix %q contains whitespace", suffix)
+			return Token{}, fmt.Errorf("url suffix contains whitespace")
 		}
 		return Token{Kind: URL, Suffix: suffix}, nil
 	case strings.HasPrefix(value, "@generate:"):
 		generator := strings.TrimPrefix(value, "@generate:")
 		if !slices.Contains(Generators, generator) {
-			return Token{}, fmt.Errorf("unknown generator %q", generator)
+			return Token{}, fmt.Errorf("unknown generator")
 		}
 		return Token{Kind: Generate, Generator: generator}, nil
 	case strings.HasPrefix(value, "@stack:"):
 		service, field, ok := strings.Cut(strings.TrimPrefix(value, "@stack:"), ".")
 		if !ok || !slices.Contains(StackFields, field) {
-			return Token{}, fmt.Errorf("stack token %q must look like @stack:<service>.<field>", value)
+			return Token{}, fmt.Errorf("stack token must look like @stack:<service>.<field>")
 		}
 		return Token{Kind: Stack, Service: service, Field: field}, nil
 	}
-	return Token{}, fmt.Errorf("unknown token %q", value)
+	return Token{}, fmt.Errorf("unknown token")
 }
 
 // NewSecret returns a new secret in the named format.
@@ -133,6 +134,42 @@ func NewSecret(generator string) (string, error) {
 		return string(b), nil
 	}
 	return "", fmt.Errorf("unknown generator %q", generator)
+}
+
+var generatedPassword = regexp.MustCompile(`^[A-Za-z0-9]{24}$`)
+
+// ValidGenerated reports whether value has the exact format NewSecret
+// produces for generator. Restore validation uses it to keep generated app
+// secrets from being replaced by arbitrary values.
+func ValidGenerated(generator, value string) bool {
+	switch generator {
+	case "password":
+		return generatedPassword.MatchString(value)
+	case "hex32":
+		return decodeHexLen(value, 16)
+	case "hex64":
+		return decodeHexLen(value, 32)
+	case "hex128":
+		return decodeHexLen(value, 64)
+	case "base64-32":
+		if !strings.HasPrefix(value, "base64:") {
+			return false
+		}
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(value, "base64:"))
+		return err == nil && len(raw) == 32
+	case "base64-raw-32":
+		raw, err := base64.StdEncoding.DecodeString(value)
+		return err == nil && len(raw) == 32
+	case "base32":
+		raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(value)
+		return err == nil && len(raw) == 20
+	}
+	return false
+}
+
+func decodeHexLen(value string, want int) bool {
+	raw, err := hex.DecodeString(value)
+	return err == nil && len(raw) == want
 }
 
 func randomBytes(n int) ([]byte, error) {

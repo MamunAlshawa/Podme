@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -88,4 +90,53 @@ func composeVolumeNames(content string) ([]string, error) {
 	}
 	slices.Sort(names)
 	return names, nil
+}
+
+// substituteCompose resolves ${KEY} placeholders on parsed YAML scalar nodes
+// and re-marshals the document. A value can therefore never break out of its
+// scalar, and values are not re-scanned for further placeholders.
+func substituteCompose(content string, values map[string]string) (string, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		return "", fmt.Errorf("reading compose file: %w", err)
+	}
+	var missing []string
+	var walk func(*yaml.Node)
+	walk = func(node *yaml.Node) {
+		if node.Kind == yaml.ScalarNode {
+			if strings.Contains(node.Value, "${") {
+				node.Value = envPlaceholder.ReplaceAllStringFunc(node.Value, func(match string) string {
+					key := match[2 : len(match)-1]
+					if value, ok := values[key]; ok {
+						return value
+					}
+					if !slices.Contains(missing, key) {
+						missing = append(missing, key)
+					}
+					return match
+				})
+				if node.Tag == "" {
+					node.Tag = "!!str"
+				}
+			}
+			return
+		}
+		for _, child := range node.Content {
+			walk(child)
+		}
+	}
+	walk(&doc)
+	if len(missing) > 0 {
+		return "", fmt.Errorf("has unresolved placeholders in its compose file: %s", strings.Join(missing, ", "))
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return "", fmt.Errorf("writing compose file: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return "", fmt.Errorf("writing compose file: %w", err)
+	}
+	return buf.String(), nil
 }

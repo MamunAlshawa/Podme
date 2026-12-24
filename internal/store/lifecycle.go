@@ -11,9 +11,20 @@ import (
 	"time"
 )
 
-func StartApp(ctx context.Context, app string) error {
-	return appErr(app, startApp(ctx, app))
+func runAppLocked(app string, fn func() error) error {
+	unlock, err := lockStore()
+	if err != nil {
+		return appErr(app, err)
+	}
+	defer unlock()
+	return appErr(app, fn())
 }
+
+func StartApp(ctx context.Context, app string) error {
+	return runAppLocked(app, func() error { return startApp(ctx, app) })
+}
+
+// startApp assumes the caller holds the store lock.
 func startApp(ctx context.Context, app string) error { //nolint:dupl // start and stop deliberately mirror each other
 	status, err := AppStatus(ctx, app)
 	if err != nil {
@@ -40,8 +51,10 @@ func startApp(ctx context.Context, app string) error { //nolint:dupl // start an
 	return systemctlAction(ctx, app, "start")
 }
 func StopApp(ctx context.Context, app string) error {
-	return appErr(app, stopApp(ctx, app))
+	return runAppLocked(app, func() error { return stopApp(ctx, app) })
 }
+
+// stopApp assumes the caller holds the store lock.
 func stopApp(ctx context.Context, app string) error { //nolint:dupl // start and stop deliberately mirror each other
 	status, err := AppStatus(ctx, app)
 	if err != nil {

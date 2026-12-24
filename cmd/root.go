@@ -76,7 +76,7 @@ func Execute() error {
 	if fileLog != nil {
 		if err != nil {
 			fileLog.Error("command failed",
-				slog.String("error", err.Error()),
+				slog.String("error", store.RedactSensitive(err.Error())),
 				slog.Duration("duration", time.Since(start)))
 		} else {
 			fileLog.Info("command completed", slog.Duration("duration", time.Since(start)))

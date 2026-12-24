@@ -8,7 +8,7 @@ import (
 
 // proxySite renders one site block. Caddy terminates TLS on every site, so the
 // address is always the bare host and Caddy adds the http-to-https redirect.
-func proxySite(comment, host, bind, upstream, mode, extraHeaders string) string {
+func proxySite(comment, host, bind, upstream, mode, extraHeaders, proxyExtra string) string {
 	var b strings.Builder
 	b.WriteString(comment)
 	b.WriteString(host + " {\n")
@@ -17,7 +17,7 @@ func proxySite(comment, host, bind, upstream, mode, extraHeaders string) string 
 		b.WriteString("\ttls internal\n")
 	}
 	b.WriteString("\n\tencode zstd gzip\n\n\theader {\n")
-	b.WriteString("\t\t-Server\n\t\t-X-Powered-By\n\t\t-Alt-Svc\n")
+	b.WriteString("\t\t-Server\n\t\t-X-Powered-By\n\t\t-Alt-Svc\n\t\t-Via\n")
 	if mode == TLSAcme {
 		// A long max-age would strand clients on https after a switch to the
 		// local CA. Stay short while Podme is alpha.
@@ -25,11 +25,14 @@ func proxySite(comment, host, bind, upstream, mode, extraHeaders string) string 
 	}
 	b.WriteString(extraHeaders)
 	b.WriteString("\t}\n\n\treverse_proxy " + upstream + " {\n")
+	b.WriteString(proxyExtra)
 	b.WriteString("\t\theader_up Host {host}\n")
+	b.WriteString("\t\theader_up X-Podme-Client-IP {remote_host}\n")
 	b.WriteString("\t\theader_up X-Real-IP 127.0.0.1\n")
 	b.WriteString("\t\theader_up X-Forwarded-For 127.0.0.1\n")
 	b.WriteString("\t\theader_up X-Forwarded-Host {host}\n")
 	b.WriteString("\t\theader_up -Forwarded\n")
+	b.WriteString("\t\theader_up -Via\n")
 	b.WriteString("\t}\n}\n")
 	return b.String()
 }
@@ -40,7 +43,11 @@ func caddyUISite(domain, bind, mode string) string {
 	if domain == "" {
 		return ""
 	}
-	return proxySite("# Podme web UI, served from 'podmecli serve' on loopback.\n", domain, bind, WebUIAddr, mode, uiHeaders) + "\n"
+	proxyExtra := "\t\ttransport http {\n" +
+		"\t\t\ttls_trust_pool file " + caddyUICAFile + "\n" +
+		"\t\t\ttls_server_name 127.0.0.1\n" +
+		"\t\t}\n"
+	return proxySite("# Podme web UI, served by 'podmecli serve' over authenticated loopback TLS.\n", domain, bind, "https://"+WebUIAddr, mode, uiHeaders, proxyExtra) + "\n"
 }
 
 // caddyGlobalOptions holds the global directives: the unix admin endpoint, and
@@ -60,7 +67,7 @@ func caddyGlobalOptions(mode, email string, staging bool) string {
 }
 func caddySite(app, domain string, port int, bind, mode string) string {
 	comment := fmt.Sprintf("# Managed by podmecli for the %q app. Do not edit; run 'podmecli install/uninstall %s'.\n", app, app)
-	return proxySite(comment, app+"."+domain, bind, fmt.Sprintf("127.0.0.1:%d", port), mode, "")
+	return proxySite(comment, app+"."+domain, bind, fmt.Sprintf("127.0.0.1:%d", port), mode, "", "")
 }
 func getCaddyDir() (string, error) {
 	root, err := configRoot()

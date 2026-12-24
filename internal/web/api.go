@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -91,6 +92,7 @@ func registerAPI(e *echo.Echo, resources *resourceSampler) {
 	a.POST("/update", update)
 	a.GET("/podme/check", checkPodmeUpdate)
 	a.POST("/podme/update", updatePodme)
+	a.GET("/podme/update/status", updatePodmeStatus)
 	a.POST("/backup/export", backupExport)
 	a.POST("/backup/import", backupImport)
 	a.DELETE("/volumes", purgeVolumes)
@@ -179,7 +181,8 @@ func localRequest(c *echo.Context) bool {
 func withStatus(ctx context.Context, v appView, local bool) appView {
 	status, err := store.AppStatus(ctx, v.ID)
 	if err != nil {
-		v.Error = err.Error()
+		slog.Warn("reading app status failed", slog.String("app", v.ID), slog.String("error", store.RedactSensitive(err.Error())))
+		v.Error = "status unavailable"
 		return v
 	}
 	return withStatusValue(v, status, local)
@@ -570,7 +573,7 @@ func bindJSON(c *echo.Context, dst any) error {
 		if errors.As(err, &tooLarge) {
 			return echo.NewHTTPError(http.StatusRequestEntityTooLarge, "request body is too large")
 		}
-		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		return echo.NewHTTPError(http.StatusBadRequest, "invalid JSON body")
 	}
 	return nil
 }

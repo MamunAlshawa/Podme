@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/MamunAlshawa/PodmeCli/internal/redact"
 )
 
 const (
@@ -75,8 +77,8 @@ func New(consoleLevel slog.Level, command, version string) Loggers {
 		slog.String("version", version),
 		slog.Int("pid", os.Getpid()),
 	}
-	fileLogger := slog.New(fileHandler).With(attrs...)
-	logger := slog.New(teeHandler{handlers: []slog.Handler{consoleHandler, fileHandler}}).With(attrs...)
+	fileLogger := slog.New(redactingHandler{inner: fileHandler}).With(attrs...)
+	logger := slog.New(redactingHandler{inner: teeHandler{handlers: []slog.Handler{consoleHandler, fileHandler}}}).With(attrs...)
 	return Loggers{
 		Logger: logger,
 		File:   fileLogger,
@@ -276,4 +278,56 @@ func (w *rotatingWriter) Close() error {
 		w.lock = nil
 	}
 	return errors.Join(errs...)
+}
+
+// redactingHandler masks credential patterns in every record before the
+// console or persistent log handler sees it. Exact saved secrets are redacted
+// by the caller/CLI boundary as well.
+type redactingHandler struct {
+	inner slog.Handler
+}
+
+func (h redactingHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.inner.Enabled(ctx, level)
+}
+
+func (h redactingHandler) Handle(ctx context.Context, record slog.Record) error {
+	out := slog.NewRecord(record.Time, record.Level, redact.Patterns(record.Message), record.PC)
+	record.Attrs(func(attr slog.Attr) bool {
+		out.AddAttrs(redactAttr(attr))
+		return true
+	})
+	return h.inner.Handle(ctx, out)
+}
+
+func (h redactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	out := make([]slog.Attr, len(attrs))
+	for i, attr := range attrs {
+		out[i] = redactAttr(attr)
+	}
+	return redactingHandler{inner: h.inner.WithAttrs(out)}
+}
+
+func (h redactingHandler) WithGroup(name string) slog.Handler {
+	return redactingHandler{inner: h.inner.WithGroup(name)}
+}
+
+func redactAttr(attr slog.Attr) slog.Attr {
+	attr.Value = attr.Value.Resolve()
+	switch attr.Value.Kind() {
+	case slog.KindString:
+		attr.Value = slog.StringValue(redact.Patterns(attr.Value.String()))
+	case slog.KindAny:
+		if err, ok := attr.Value.Any().(error); ok && err != nil {
+			attr.Value = slog.StringValue(redact.Patterns(err.Error()))
+		}
+	case slog.KindGroup:
+		group := attr.Value.Group()
+		out := make([]slog.Attr, len(group))
+		for i, item := range group {
+			out[i] = redactAttr(item)
+		}
+		attr.Value = slog.GroupValue(out...)
+	}
+	return attr
 }

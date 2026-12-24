@@ -23,7 +23,7 @@ export default defineNuxtConfig({
   // `nuxt dev` proxies the API to the Go server so the browser stays same-origin.
   nitro: {
     devProxy: {
-      '/api': { target: 'http://127.0.0.1:8090/api', changeOrigin: true },
+      '/api': { target: 'https://127.0.0.1:8090/api', changeOrigin: true, secure: false },
     },
   },
 })

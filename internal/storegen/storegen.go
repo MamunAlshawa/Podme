@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/MamunAlshawa/PodmeCli/internal/dbservice"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -56,7 +57,7 @@ type App struct {
 	Version string `yaml:"version"`
 	// VolumePaths overrides the default config mount. Empty means /config.
 	VolumePaths []string `yaml:"volumePaths"`
-	// Command overrides the image command. Used by Redis/Valkey to enable a
+	// Command overrides the image command. Used by Valkey to enable a
 	// password from Env; ${VAR} placeholders are substituted at install.
 	Command []string `yaml:"command"`
 	// Mounts declares host folders a user must supply for the app to be
@@ -68,6 +69,9 @@ type App struct {
 	// PostgresExtensions are installed into the app's database by the shared
 	// postgres provisioner as the postgres superuser before the app starts.
 	PostgresExtensions []string `yaml:"postgresExtensions"`
+	// Meilisearch declares the exact indexes and actions a per-app Meili key
+	// may access. Required for apps with a @stack:meilisearch token.
+	Meilisearch *dbservice.MeilisearchScope `yaml:"meilisearch"`
 	// CustomEnv lets users add extra plain environment variables that are not
 	// part of the manifest Env map. Managed/secrets keys remain off limits.
 	CustomEnv bool `yaml:"customEnv"`
@@ -85,8 +89,15 @@ type Helper struct {
 	VolumePaths []string `yaml:"volumePaths"`
 }
 
+func joinImageRef(repository, tag string) string {
+	if strings.HasPrefix(tag, "sha256:") {
+		return repository + "@" + tag
+	}
+	return repository + ":" + tag
+}
+
 func (h Helper) imageRef() string {
-	return h.Image + ":" + h.Tag
+	return joinImageRef(h.Image, h.Tag)
 }
 
 func (h Helper) volumes() []string {
@@ -111,21 +122,28 @@ type EnvField struct {
 	Default     string `yaml:"default,omitempty" json:"Default,omitempty"`
 }
 
+type helperMetaJSON struct {
+	Name  string `json:"Name"`
+	Image string `json:"Image"`
+}
+
 type appJSON struct {
-	Version            string            `json:"Version"`
-	Description        string            `json:"Description,omitempty"`
-	AppNotes           string            `json:"AppNotes,omitempty"`
-	NoRoute            bool              `json:"NoRoute,omitempty"`
-	Port               string            `json:"Port"`
-	Website            string            `json:"Website,omitempty"`
-	Upstream           string            `json:"Upstream"`
-	UpstreamTag        string            `json:"UpstreamTag"`
-	Mounts             []MountPoint      `json:"Mounts,omitempty"`
-	EnvFields          []EnvField        `json:"EnvFields,omitempty"`
-	Requires           []string          `json:"Requires,omitempty"`
-	PostgresExtensions []string          `json:"PostgresExtensions,omitempty"`
-	CustomEnv          bool              `json:"CustomEnv,omitempty"`
-	Env                map[string]string `json:"Env,omitempty"`
+	Version            string                      `json:"Version"`
+	Description        string                      `json:"Description,omitempty"`
+	AppNotes           string                      `json:"AppNotes,omitempty"`
+	NoRoute            bool                        `json:"NoRoute,omitempty"`
+	Port               string                      `json:"Port"`
+	Website            string                      `json:"Website,omitempty"`
+	Upstream           string                      `json:"Upstream"`
+	UpstreamTag        string                      `json:"UpstreamTag"`
+	Mounts             []MountPoint                `json:"Mounts,omitempty"`
+	EnvFields          []EnvField                  `json:"EnvFields,omitempty"`
+	Requires           []string                    `json:"Requires,omitempty"`
+	PostgresExtensions []string                    `json:"PostgresExtensions,omitempty"`
+	Meilisearch        *dbservice.MeilisearchScope `json:"Meilisearch,omitempty"`
+	CustomEnv          bool                        `json:"CustomEnv,omitempty"`
+	Env                map[string]string           `json:"Env,omitempty"`
+	Helpers            []helperMetaJSON            `json:"Helpers,omitempty"`
 }
 
 // LoadManifest reads the catalogue.
@@ -172,12 +190,12 @@ func (a App) imageRef() string {
 	}
 	first, _, hasSlash := strings.Cut(name, "/")
 	if hasSlash && (strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost") {
-		return name + ":" + a.Tag
+		return joinImageRef(name, a.Tag)
 	}
 	if !hasSlash {
 		name = "linuxserver/" + name
 	}
-	return "lscr.io/" + name + ":" + a.Tag
+	return joinImageRef("lscr.io/"+name, a.Tag)
 }
 
 func (a App) catalogVersion() string {
@@ -273,8 +291,44 @@ func (a App) envFields() []EnvField {
 	return fields
 }
 
+type composeService struct {
+	Image         string            `yaml:"image"`
+	ContainerName string            `yaml:"container_name"`
+	Restart       string            `yaml:"restart"`
+	Environment   map[string]string `yaml:"environment"`
+	Command       []string          `yaml:"command,omitempty"`
+	Ports         []string          `yaml:"ports,omitempty"`
+	Volumes       []string          `yaml:"volumes,omitempty"`
+	Init          bool              `yaml:"init,omitempty"`
+}
+
+type composeFile struct {
+	Name     string                    `yaml:"name"`
+	Services map[string]composeService `yaml:"services"`
+	Volumes  map[string]struct{}       `yaml:"volumes"`
+}
+
+func marshalCompose(doc composeFile) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // Render returns the generated files for one app, keyed by relative path.
+// Compose is marshalled from typed values, never built by string formatting,
+// so manifest rows can never break out of a YAML scalar.
 func Render(m Manifest, a App, storeDir string) map[string][]byte {
+	helperMeta := make([]helperMetaJSON, 0, len(a.Helpers))
+	for _, h := range a.Helpers {
+		helperMeta = append(helperMeta, helperMetaJSON{Name: h.Name, Image: h.imageRef()})
+	}
 	meta, err := json.MarshalIndent(appJSON{
 		Version:            a.catalogVersion(),
 		Description:        a.Description,
@@ -288,78 +342,104 @@ func Render(m Manifest, a App, storeDir string) map[string][]byte {
 		EnvFields:          a.envFields(),
 		Requires:           a.stackRequires(),
 		PostgresExtensions: a.PostgresExtensions,
+		Meilisearch:        a.Meilisearch,
 		CustomEnv:          a.CustomEnv,
 		Env:                a.envValues(m),
+		Helpers:            helperMeta,
 	}, "", "  ")
 	if err != nil {
 		panic(err)
 	}
 
-	var yamlBuf bytes.Buffer
-	fmt.Fprintf(&yamlBuf, "name: %s\nservices:\n  %s:\n", a.Name, a.Name)
-	fmt.Fprintf(&yamlBuf, "    image: %s\n", a.imageRef())
-	fmt.Fprintf(&yamlBuf, "    container_name: %s\n", a.Name)
-	yamlBuf.WriteString("    restart: unless-stopped\n")
-	yamlBuf.WriteString("    environment:\n")
-	yamlBuf.WriteString("      PUID: ${PUID}\n")
-	yamlBuf.WriteString("      PGID: ${PGID}\n")
-	yamlBuf.WriteString("      TZ: ${TZ}\n")
-	for _, key := range sortedKeys(a.Env) {
-		fmt.Fprintf(&yamlBuf, "      %s: ${%s}\n", key, key)
+	mainEnv := map[string]string{
+		"PUID": "${PUID}",
+		"PGID": "${PGID}",
+		"TZ":   "${TZ}",
 	}
-	if len(a.Command) > 0 {
-		yamlBuf.WriteString("    command:\n")
-		for _, arg := range a.Command {
-			fmt.Fprintf(&yamlBuf, "      - %q\n", arg)
-		}
+	for _, key := range sortedKeys(a.Env) {
+		mainEnv[key] = "${" + key + "}"
+	}
+	mainService := composeService{
+		Image:         a.imageRef(),
+		ContainerName: a.Name,
+		Restart:       "unless-stopped",
+		Environment:   mainEnv,
+		Command:       a.Command,
 	}
 	if !a.NoRoute {
-		yamlBuf.WriteString("    ports:\n")
-		fmt.Fprintf(&yamlBuf, "      - %q\n", a.publishSpec())
+		mainService.Ports = []string{a.publishSpec()}
 	}
-	yamlBuf.WriteString("    volumes:\n")
 	for _, path := range a.volumes() {
-		fmt.Fprintf(&yamlBuf, "      - %s:%s\n", volumeName(a.Name, path), path)
+		mainService.Volumes = append(mainService.Volumes, volumeName(a.Name, path)+":"+path)
+	}
+
+	services := map[string]composeService{a.Name: mainService}
+	volumes := map[string]struct{}{}
+	for _, path := range a.volumes() {
+		volumes[volumeName(a.Name, path)] = struct{}{}
 	}
 	for _, h := range a.Helpers {
-		fmt.Fprintf(&yamlBuf, "  %s:\n", h.Name)
-		fmt.Fprintf(&yamlBuf, "    image: %s\n", h.imageRef())
-		fmt.Fprintf(&yamlBuf, "    container_name: %s\n", helperContainerName(a.Name, h.Name))
-		yamlBuf.WriteString("    restart: unless-stopped\n")
-		if h.Init {
-			yamlBuf.WriteString("    init: true\n")
+		svc := composeService{
+			Image:         h.imageRef(),
+			ContainerName: helperContainerName(a.Name, h.Name),
+			Restart:       "unless-stopped",
+			Environment: map[string]string{
+				"PUID": "${PUID}",
+				"PGID": "${PGID}",
+				"TZ":   "${TZ}",
+			},
+			Command: h.Command,
+			Init:    h.Init,
 		}
-		yamlBuf.WriteString("    environment:\n")
-		yamlBuf.WriteString("      PUID: ${PUID}\n")
-		yamlBuf.WriteString("      PGID: ${PGID}\n")
-		yamlBuf.WriteString("      TZ: ${TZ}\n")
-		if len(h.Command) > 0 {
-			yamlBuf.WriteString("    command:\n")
-			for _, arg := range h.Command {
-				fmt.Fprintf(&yamlBuf, "      - %q\n", arg)
-			}
-		}
-		if len(h.volumes()) > 0 {
-			yamlBuf.WriteString("    volumes:\n")
-			for _, path := range h.volumes() {
-				fmt.Fprintf(&yamlBuf, "      - %s:%s\n", helperVolumeName(a.Name, h.Name, path), path)
-			}
-		}
-	}
-	yamlBuf.WriteString("volumes:\n")
-	for _, path := range a.volumes() {
-		fmt.Fprintf(&yamlBuf, "  %s:\n", volumeName(a.Name, path))
-	}
-	for _, h := range a.Helpers {
 		for _, path := range h.volumes() {
-			fmt.Fprintf(&yamlBuf, "  %s:\n", helperVolumeName(a.Name, h.Name, path))
+			svc.Volumes = append(svc.Volumes, helperVolumeName(a.Name, h.Name, path)+":"+path)
+			volumes[helperVolumeName(a.Name, h.Name, path)] = struct{}{}
 		}
+		services[h.Name] = svc
+	}
+	compose, err := marshalCompose(composeFile{
+		Name:     a.Name,
+		Services: services,
+		Volumes:  volumes,
+	})
+	if err != nil {
+		panic(err)
 	}
 
 	return map[string][]byte{
-		"podman-compose.yml": yamlBuf.Bytes(),
+		"podman-compose.yml": compose,
 		"podme-app.json":     append(meta, '\n'),
 	}
+}
+
+// ValidateStore checks that a store checkout's catalogue passes every
+// validator rule and that its generated compose/metadata files match the
+// catalogue exactly. Runtime calls this after cloning so a compromised store
+// cannot ship unvalidated compose or metadata.
+func ValidateStore(storeDir string) error {
+	m, err := LoadManifest(filepath.Join(storeDir, ManifestPath))
+	if err != nil {
+		return err
+	}
+	if len(m.Apps) == 0 {
+		return fmt.Errorf("%s has no apps", ManifestPath)
+	}
+	if err := validate(m); err != nil {
+		return err
+	}
+	for _, a := range m.Apps {
+		for rel, want := range Render(m, a, storeDir) {
+			path := filepath.Join(storeDir, a.Name, rel)
+			got, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("%s is missing generated file %s: %w", a.Name, rel, err)
+			}
+			if !bytes.Equal(got, want) {
+				return fmt.Errorf("%s: generated file %s does not match the catalog; run store gen", a.Name, rel)
+			}
+		}
+	}
+	return nil
 }
 
 // requireCheckout refuses to write into a directory that is not a git checkout.
@@ -436,9 +516,12 @@ func readNotes(storeDir, app string) string {
 }
 
 func fetchIcon(url, path string) error {
-	data, err := httpGet(url)
+	data, err := httpGetIcon(url)
 	if err != nil {
 		return err
+	}
+	if !bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")) {
+		return fmt.Errorf("logo is not a PNG image")
 	}
 	return os.WriteFile(path, data, 0o644)
 }

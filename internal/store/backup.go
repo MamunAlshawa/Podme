@@ -17,13 +17,23 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/MamunAlshawa/PodmeCli/internal/dbservice"
+	"github.com/MamunAlshawa/PodmeCli/internal/envtoken"
+	"github.com/MamunAlshawa/PodmeCli/internal/validate"
 )
 
 const (
-	maxEntrySize        = 100 << 30
-	maxConfigEntrySize  = 8 << 20
-	maxConfigArchiveLen = 16 << 20
-	volumeNameRegex     = `^podme-[a-zA-Z0-9_-]+$`
+	maxEntrySize         = 100 << 30
+	maxConfigEntrySize   = 8 << 20
+	maxConfigArchiveLen  = 16 << 20
+	maxConfigTarSize     = 20 << 20
+	maxArchiveEntries    = 4096
+	maxImportVolumes     = 1024
+	maxTotalExpandedSize = 256 << 30
+	maxVolumeTarEntries  = 2_000_000
+	maxTrailingBytes     = 1 << 20
+	volumeNameRegex      = `^podme-[a-zA-Z0-9_-]+$`
 
 	// configEntry carries config.json, apps/*.json and the list of apps that
 	// were installed. Its name deliberately fails the volume pattern, so a
@@ -35,8 +45,9 @@ const (
 )
 
 var (
-	validVolumeName      = regexp.MustCompile(volumeNameRegex)
-	internalSecretFormat = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+	validVolumeName     = regexp.MustCompile(volumeNameRegex)
+	internalMeiliKey    = regexp.MustCompile(`^[A-Za-z0-9_-]{16,512}$`)
+	internalResetMarker = "1"
 )
 
 // BackupResult reports what a backup touched. Volumes holds volume names,
@@ -75,7 +86,7 @@ func stopAllApps(ctx context.Context) ([]string, error) {
 			slog.Debug("app already stopped, skipping stop for backup", slog.String("app", appName))
 			continue
 		}
-		if err := StopApp(ctx, appName); err != nil {
+		if err := stopApp(ctx, appName); err != nil {
 			return stopped, fmt.Errorf("failed to stop %s for backup: %w", appName, err)
 		}
 		stopped = append(stopped, appName)
@@ -315,33 +326,43 @@ func validateRestoredConfig(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-func validateRestoredAppConfig(app string, data []byte) ([]byte, error) {
+func validateRestoredAppConfig(app string, meta AppMeta, data []byte) ([]byte, error) {
 	var cfg appConfigFile
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("saved config for %s is not valid JSON: %w", app, err)
 	}
+	fields := envFieldMap(meta)
 	for key, value := range cfg.Env {
 		if !envKeyPattern.MatchString(key) {
 			return nil, fmt.Errorf("env key %q is not valid", key)
 		}
-		if strings.ContainsAny(value, "\r\n\x00") {
-			return nil, fmt.Errorf("env %s contains a newline or NUL", key)
+		if err := validateRestoredEnvValue(app, meta, fields, key, value); err != nil {
+			return nil, err
 		}
-		if strings.HasPrefix(key, internalEnvPrefix) && !internalSecretFormat.MatchString(value) {
-			return nil, fmt.Errorf("internal env %s has an invalid value", key)
-		}
+	}
+
+	declByTarget := map[string]MountDecl{}
+	for _, d := range meta.Mounts {
+		declByTarget[d.Target] = d
+	}
+	if len(cfg.Mounts) > 0 && len(meta.Mounts) == 0 {
+		return nil, fmt.Errorf("%s does not declare any host folders", app)
 	}
 	seenTargets := make(map[string]bool, len(cfg.Mounts))
 	for i := range cfg.Mounts {
 		m := &cfg.Mounts[i]
-		if m.Source == "" || !filepath.IsAbs(m.Source) {
-			return nil, fmt.Errorf("mount source %q must be an absolute path", m.Source)
+		if filepath.Clean(m.Source) != m.Source || filepath.Clean(m.Target) != m.Target {
+			return nil, fmt.Errorf("mount paths must be clean")
 		}
-		if m.Target == "" || !filepath.IsAbs(m.Target) || m.Target == "/" {
-			return nil, fmt.Errorf("mount target %q must be an absolute path other than /", m.Target)
+		if err := checkMountPaths(*m); err != nil {
+			return nil, fmt.Errorf("mount %d: %w", i, err)
 		}
-		if strings.ContainsAny(m.Source+m.Target, "\r\n\x00") {
-			return nil, fmt.Errorf("mount paths cannot contain newlines or NUL")
+		decl, ok := declByTarget[m.Target]
+		if !ok {
+			return nil, fmt.Errorf("mount target %s is not declared by %s", m.Target, app)
+		}
+		if decl.ReadOnly {
+			m.ReadOnly = true
 		}
 		if seenTargets[m.Target] {
 			return nil, fmt.Errorf("mount target %s is mounted twice", m.Target)
@@ -355,40 +376,143 @@ func validateRestoredAppConfig(app string, data []byte) ([]byte, error) {
 	return out, nil
 }
 
+// validateRestoredEnvValue keeps a restored app config inside the manifest's
+// policy. Editable plain fields and custom env are user input; generated
+// secrets must match their generator format; stack values are re-resolved on
+// reinstall; plain managed and derived (domain/url) overrides are rejected.
+func validateRestoredEnvValue(app string, meta AppMeta, fields map[string]EnvFieldDecl, key, value string) error {
+	if strings.HasPrefix(key, internalEnvPrefix) {
+		return validateRestoredInternalEnv(app, meta, key, value)
+	}
+	if err := validate.EnvValue(value); err != nil {
+		return fmt.Errorf("env %s: %w", key, err)
+	}
+	if _, ok := fields[key]; ok {
+		return nil
+	}
+	if meta.CustomEnv {
+		if _, managed := meta.Env[key]; !managed {
+			return nil
+		}
+	}
+	raw, ok := meta.Env[key]
+	if !ok {
+		return fmt.Errorf("env %s is not declared by %s", key, app)
+	}
+	token, err := envtoken.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("env %s: %w", key, err)
+	}
+	switch token.Kind {
+	case envtoken.Plain:
+		return fmt.Errorf("env %s is managed by %s and cannot be restored as an override", key, app)
+	case envtoken.Domain, envtoken.URL:
+		return fmt.Errorf("env %s is derived from Podme configuration and cannot be restored", key)
+	case envtoken.Generate:
+		if !envtoken.ValidGenerated(token.Generator, value) {
+			return fmt.Errorf("env %s has an invalid generated secret format", key)
+		}
+		return nil
+	case envtoken.Stack:
+		// Stack values are re-resolved from hidden credentials on reinstall.
+		return nil
+	default:
+		return fmt.Errorf("env %s has an unsupported token", key)
+	}
+}
+
+func validateRestoredInternalEnv(app string, meta AppMeta, key, value string) error {
+	serviceFor := map[string]string{
+		"__mariadb_password":  dbservice.MariaDB,
+		"__mongo_password":    dbservice.Mongo,
+		"__postgres_password": dbservice.Postgres,
+		"__valkey_password":   dbservice.Valkey,
+		"__valkey_db":         dbservice.Valkey,
+		"__valkey_db2":        dbservice.Valkey,
+		"__valkey_db_reset":   dbservice.Valkey,
+		"__valkey_db2_reset":  dbservice.Valkey,
+		"__meilisearch_key":   dbservice.Meilisearch,
+	}
+	service, known := serviceFor[key]
+	if !known {
+		return fmt.Errorf("internal env %s is not recognized", key)
+	}
+	if !slices.Contains(meta.Requires, service) {
+		return fmt.Errorf("internal env %s is not valid for %s", key, app)
+	}
+	switch key {
+	case "__valkey_db", "__valkey_db2":
+		if _, err := parseValkeyDatabase(app, key, value); err != nil {
+			return err
+		}
+		return nil
+	case "__valkey_db_reset", "__valkey_db2_reset":
+		if value != internalResetMarker {
+			return fmt.Errorf("internal env %s has an invalid value", key)
+		}
+		return nil
+	case "__meilisearch_key":
+		if !internalMeiliKey.MatchString(value) {
+			return fmt.Errorf("internal env %s has an invalid value", key)
+		}
+		return nil
+	default:
+		if !envtoken.ValidGenerated("password", value) {
+			return fmt.Errorf("internal env %s has an invalid value", key)
+		}
+		return nil
+	}
+}
+
 // packZstd tars the entries in tmpDir, in the given order, into an already
-// opened private archive file. The file is created with mode 0600 by the
-// caller, so secrets never sit in a world-readable temporary path.
+// opened private archive file. The tar writer runs in a goroutine so a zstd
+// process that exits early cannot deadlock the export waiting on a full pipe.
 func packZstd(ctx context.Context, out *os.File, tmpDir string, entries []string) error {
 	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
 
 	cmd := exec.CommandContext(ctx, "zstd", "--compress", "-10", "-")
 	cmd.Stdin = pr
 	cmd.Stdout = out
+	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 		return fmt.Errorf("starting zstd: %w", err)
 	}
 
-	tw := tar.NewWriter(pw)
-	var tarErr error
-	for _, name := range entries {
-		mode := int64(0o644)
-		if name == configEntry {
-			mode = int64(filePerm)
+	tarDone := make(chan error, 1)
+	go func() {
+		tw := tar.NewWriter(pw)
+		var tarErr error
+		for _, name := range entries {
+			mode := int64(0o644)
+			if name == configEntry {
+				mode = int64(filePerm)
+			}
+			if tarErr = addToTar(tw, filepath.Join(tmpDir, name), name, mode); tarErr != nil {
+				break
+			}
 		}
-		if tarErr = addToTar(tw, filepath.Join(tmpDir, name), name, mode); tarErr != nil {
-			break
+		if tarErr == nil {
+			tarErr = tw.Close()
 		}
-	}
-	if tarErr == nil {
-		tarErr = tw.Close()
-	}
-	_ = pw.CloseWithError(tarErr)
+		_ = pw.CloseWithError(tarErr)
+		tarDone <- tarErr
+	}()
 
-	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("zstd compression: %w", err)
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		// Unblock a writer stuck on the pipe because zstd exited early.
+		_ = pr.CloseWithError(waitErr)
+		if tarErr := <-tarDone; tarErr != nil {
+			return fmt.Errorf("zstd compression: %w (tar: %v)", waitErr, tarErr)
+		}
+		return fmt.Errorf("zstd compression: %w", waitErr)
 	}
-	if tarErr != nil {
+	// Even a zero exit can happen before all stdin was consumed in unusual
+	// failure modes; close the read end so a blocked tar writer always wakes.
+	_ = pr.CloseWithError(io.ErrClosedPipe)
+	if tarErr := <-tarDone; tarErr != nil {
 		return tarErr
 	}
 	if err := out.Chmod(filePerm); err != nil {

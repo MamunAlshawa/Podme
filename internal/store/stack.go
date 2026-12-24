@@ -19,9 +19,10 @@ import (
 
 // stackCreds are the credentials a stack service provisions for one app.
 type stackCreds struct {
-	user     string
-	password string
-	database string
+	user      string
+	password  string
+	database  string
+	database2 string
 }
 
 // stackService is a shared store app that other apps depend on through
@@ -72,8 +73,7 @@ var stackServices = map[string]stackService{
 		provision: provisionMongo,
 		harden:    waitForMongo,
 	},
-	dbservice.Redis:  newRedisStack(redisSpec{container: "redis", cli: "redis-cli", passwordKey: "REDIS_PASSWORD", credsKey: "__redis_password", port: "6379", scheme: "redis"}),
-	dbservice.Valkey: newRedisStack(redisSpec{container: "valkey", cli: "valkey-cli", passwordKey: "VALKEY_PASSWORD", credsKey: "__valkey_password", port: "6379", scheme: "redis"}), //nolint:gosec // env key names, not credentials
+	dbservice.Valkey: newRedisStack(redisSpec{container: "valkey", cli: "valkey-cli", passwordKey: "VALKEY_PASSWORD", credsKey: valkeyPasswordKey, port: "6379", scheme: "redis"}), //nolint:gosec // env key names, not credentials
 	dbservice.Meilisearch: {
 		port:      "7700",
 		creds:     meilisearchCreds,
@@ -107,6 +107,11 @@ func stackValue(app string, token envtoken.Token, cfg *appConfigFile) (string, e
 		return svc.port, nil
 	case "database":
 		return creds.database, nil
+	case "database2":
+		if creds.database2 == "" {
+			return "", fmt.Errorf("the %s service has no second database for %s", token.Service, app)
+		}
+		return creds.database2, nil
 	case "user":
 		return creds.user, nil
 	case "password":
@@ -175,8 +180,20 @@ func ensureService(ctx context.Context, name, domain string) error {
 	if !installed[name] {
 		return installApp(ctx, name, InstallOptions{Domain: domain})
 	}
+	unlockStore, err := lockStore()
+	if err != nil {
+		return err
+	}
+	defer unlockStore()
 	if err := startApp(ctx, name); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
+	}
+	if name == dbservice.Valkey {
+		if svc, ok := stackServices[name]; ok {
+			if err := svc.harden(ctx); err != nil {
+				return fmt.Errorf("hardening the %s service: %w", name, err)
+			}
+		}
 	}
 	return nil
 }

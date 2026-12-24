@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -220,15 +221,115 @@ func copyExecutable(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0o755)
-}
-
-func InstallRelease(ctx context.Context, release ReleaseInfo) error {
-	exe, err := os.Executable()
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".podmecli-backup-*")
 	if err != nil {
 		return err
 	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncDir(dir)
+}
+
+func executablePath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
+func verifyReleaseBinary(ctx context.Context, path, wantVersion string) error {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(checkCtx, path, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("checking the downloaded binary: %w", err)
+	}
+	wantLine := "PodmeCli " + wantVersion
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		if strings.TrimSpace(line) == wantLine {
+			return nil
+		}
+	}
+	return fmt.Errorf("downloaded binary did not report %q", wantLine)
+}
+
+// RollbackRelease restores the executable saved as <exe>.old by
+// InstallRelease, syncing the replacement before returning.
+func RollbackRelease() error {
+	exe, err := executablePath()
+	if err != nil {
+		return err
+	}
+	backup := exe + ".old"
+	data, err := os.ReadFile(backup)
+	if err != nil {
+		return fmt.Errorf("reading the previous binary: %w", err)
+	}
+	next, err := os.CreateTemp(filepath.Dir(exe), ".podmecli-rollback-*")
+	if err != nil {
+		return fmt.Errorf("restoring %s: %w", exe, err)
+	}
+	nextName := next.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(nextName)
+		}
+	}()
+	if _, err := next.Write(data); err != nil {
+		_ = next.Close()
+		return err
+	}
+	if err := next.Chmod(0o755); err != nil {
+		_ = next.Close()
+		return err
+	}
+	if err := next.Sync(); err != nil {
+		_ = next.Close()
+		return err
+	}
+	if err := next.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(nextName, exe); err != nil {
+		return fmt.Errorf("restoring %s: %w", exe, err)
+	}
+	cleanup = false
+	if err := syncDir(filepath.Dir(exe)); err != nil {
+		return fmt.Errorf("flushing the restored binary: %w", err)
+	}
+	return nil
+}
+
+func InstallRelease(ctx context.Context, release ReleaseInfo) error {
+	exe, err := executablePath()
+	if err != nil {
 		return err
 	}
 
@@ -293,7 +394,14 @@ func InstallRelease(ctx context.Context, release ReleaseInfo) error {
 		_ = next.Close()
 		return err
 	}
+	if err := next.Sync(); err != nil {
+		_ = next.Close()
+		return err
+	}
 	if err := next.Close(); err != nil {
+		return err
+	}
+	if err := verifyReleaseBinary(ctx, nextName, release.Version); err != nil {
 		return err
 	}
 	backup := exe + ".old"
@@ -302,6 +410,9 @@ func InstallRelease(ctx context.Context, release ReleaseInfo) error {
 	}
 	if err := os.Rename(nextName, exe); err != nil {
 		return fmt.Errorf("replacing %s: %w (reinstall with install.sh)", exe, err)
+	}
+	if err := syncDir(filepath.Dir(exe)); err != nil {
+		return fmt.Errorf("flushing the replaced binary: %w", err)
 	}
 	return nil
 }

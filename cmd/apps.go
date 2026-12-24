@@ -13,6 +13,7 @@ var installDomain string
 var installMounts []string
 var installClearMounts bool
 var installEnv []string
+var installEnvFile string
 var uninstallAll bool
 
 var installCmd = lifecycleCmd(
@@ -38,8 +39,8 @@ systemd user daemon is reloaded to pick it up.`,
 			}
 			opts.Mounts = mounts
 		}
-		if len(installEnv) > 0 {
-			env, err := store.ParseEnvArgs(installEnv)
+		if len(installEnv) > 0 || installEnvFile != "" {
+			env, err := parseEnvFlags(installEnv, installEnvFile)
 			if err != nil {
 				return err
 			}

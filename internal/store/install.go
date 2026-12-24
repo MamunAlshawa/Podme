@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/MamunAlshawa/PodmeCli/internal/validate"
 )
 
 // InstallOptions carries what a caller may choose for an install. The zero
@@ -68,6 +70,23 @@ func lockStackServiceIfNeeded(app string) (func(), error) {
 	return lockStackService(app)
 }
 
+// appHiddenEnvSnapshot captures hidden credentials/allocation values so an
+// active app can be restarted when ensureStack rotated or assigned them.
+func appHiddenEnvSnapshot(app string) string {
+	cfg, err := loadAppConfig(app)
+	if err != nil || cfg.Env == nil {
+		return ""
+	}
+	values := make([]string, 0)
+	for key, value := range cfg.Env {
+		if strings.HasPrefix(key, internalEnvPrefix) {
+			values = append(values, key+"="+value)
+		}
+	}
+	slices.Sort(values)
+	return strings.Join(values, "\x00")
+}
+
 func installApp(ctx context.Context, app string, opts InstallOptions) error {
 	if err := RequireTimezone(); err != nil {
 		return err
@@ -79,12 +98,16 @@ func installApp(ctx context.Context, app string, opts InstallOptions) error {
 	if err != nil {
 		return appErr(app, err)
 	}
+	beforeHidden := appHiddenEnvSnapshot(app)
 	domain, err := ResolveDomain(opts.Domain)
 	if err != nil {
 		return appErr(app, err)
 	}
 	if domain == "" {
 		return appErr(app, errors.New("domain is required but not provided"))
+	}
+	if err := validateDomain(domain); err != nil {
+		return appErr(app, err)
 	}
 	if !meta.NoRoute {
 		if err := requireCaddy(); err != nil {
@@ -107,6 +130,14 @@ func installApp(ctx context.Context, app string, opts InstallOptions) error {
 
 	if err := ensureStack(ctx, meta.Requires, app, domain); err != nil {
 		return appErr(app, err)
+	}
+	afterHidden := appHiddenEnvSnapshot(app)
+	meiliStale := false
+	if meta.Meilisearch != nil {
+		meiliStale, err = hasStaleMeilisearchKeys(ctx, app)
+		if err != nil {
+			return appErr(app, err)
+		}
 	}
 
 	// Rendering and pulling touch no shared state, so they run outside the
@@ -134,6 +165,14 @@ func installApp(ctx context.Context, app string, opts InstallOptions) error {
 		return appErr(app, err)
 	}
 
+	// Serialize start/restart and post-start hooks with backup/import/uninstall
+	// so a concurrent stop cannot race volume export or import.
+	unlock, err = lockStore()
+	if err != nil {
+		return appErr(app, err)
+	}
+	defer unlock()
+
 	// Single-click install: start what was just installed. A failed start
 	// leaves the app installed and reports why. A legacy active app whose pod
 	// unit moved to its isolated network must be restarted so the running pod
@@ -141,14 +180,15 @@ func installApp(ctx context.Context, app string, opts InstallOptions) error {
 	restarted := false
 	networkChanged := beforeNetErr == nil && afterNetErr == nil &&
 		len(afterNetworks) > 0 && !slices.Equal(beforeNetworks, afterNetworks)
-	if networkChanged && !rendered.sharedService {
+	needsRestart := networkChanged || (beforeHidden != "" && beforeHidden != afterHidden) || meiliStale
+	if needsRestart && !rendered.sharedService {
 		status, statErr := AppStatus(ctx, app)
 		if statErr != nil {
-			return appErr(app, fmt.Errorf("installed, but failed to check whether it must restart on its new network: %w", statErr))
+			return appErr(app, fmt.Errorf("installed, but failed to check whether it must restart: %w", statErr))
 		}
 		if status.ActiveState == "active" {
 			if err := systemctlAction(ctx, app, "restart"); err != nil {
-				return appErr(app, fmt.Errorf("installed, but failed to restart on its new network: %w", err))
+				return appErr(app, fmt.Errorf("installed, but failed to restart with updated configuration: %w", err))
 			}
 			restarted = true
 		}
@@ -156,6 +196,11 @@ func installApp(ctx context.Context, app string, opts InstallOptions) error {
 	if !restarted {
 		if err := startApp(ctx, app); err != nil {
 			return appErr(app, fmt.Errorf("installed, but failed to start: %w", err))
+		}
+	}
+	if meta.Meilisearch != nil {
+		if err := revokeStaleMeilisearchKeys(ctx, app); err != nil {
+			return appErr(app, fmt.Errorf("installed and started, but failed to revoke the previous Meilisearch key: %w", err))
 		}
 	}
 	// Some apps still need their own first-run wizard steps done from inside
@@ -184,14 +229,13 @@ func prepareAppConfig(app string, meta AppMeta, opts InstallOptions, domain stri
 		}
 	}
 	if len(opts.Env) > 0 {
-		if len(meta.EnvFields) > 0 || meta.CustomEnv {
-			if err := validateEditableEnv(app, meta, opts.Env); err != nil {
-				return err
-			}
-			if err := saveEditableEnvUnlocked(app, meta, opts.Env); err != nil {
-				return err
-			}
-		} else if err := saveAppEnvUnlocked(app, opts.Env); err != nil {
+		if len(meta.EnvFields) == 0 && !meta.CustomEnv {
+			return invalid(fmt.Errorf("has no editable env settings"))
+		}
+		if err := validateEditableEnv(app, meta, opts.Env); err != nil {
+			return err
+		}
+		if err := saveEditableEnvUnlocked(app, meta, opts.Env); err != nil {
 			return err
 		}
 	}
@@ -245,11 +289,18 @@ func renderApp(app, domain string) (renderedApp, error) {
 	if domain == "" {
 		return renderedApp{}, fmt.Errorf("domain is required but not provided")
 	}
+	if err := validateDomain(domain); err != nil {
+		return renderedApp{}, err
+	}
 	content := string(data)
 	meta := ReadAppMeta(filepath.Join(storeDir, app))
 
-	// Compose placeholders are resolved from the Env map in podme-app.json.
+	// Compose placeholders are resolved from the Env map in podme-app.json in
+	// one pass, so a value containing "${OTHER}" cannot trigger a second
+	// substitution. Every resolved value is re-checked for control and Unicode
+	// line separators before it can reach YAML.
 	keys := envKeys(content)
+	values := make(map[string]string, len(keys)+1)
 	if len(keys) > 0 {
 		if len(meta.Env) == 0 {
 			return renderedApp{}, fmt.Errorf("store metadata has no Env values; run 'podmecli update' to refresh the store")
@@ -278,14 +329,21 @@ func renderApp(app, domain string) (renderedApp, error) {
 			if err != nil {
 				return renderedApp{}, fmt.Errorf("resolving %s: %w", key, err)
 			}
-			content = strings.ReplaceAll(content, "${"+key+"}", value)
+			if err := validate.EnvValue(value); err != nil {
+				return renderedApp{}, fmt.Errorf("resolved %s: %w", key, err)
+			}
+			values[key] = value
 		}
 		if len(missing) > 0 {
 			return renderedApp{}, fmt.Errorf("is missing %s in its podme-app.json env", strings.Join(missing, ", "))
 		}
 		slog.Debug("env substitutions applied", slog.Int("count", len(keys)), slog.String("app", app))
 	}
-	content = strings.ReplaceAll(content, "${DOMAIN}", domain)
+	values["DOMAIN"] = domain
+	content, err = substituteCompose(content, values)
+	if err != nil {
+		return renderedApp{}, err
+	}
 	if left := unresolvedPlaceholder.FindAllString(content, -1); len(left) > 0 {
 		return renderedApp{}, fmt.Errorf("has unresolved placeholders in its compose file: %s", strings.Join(left, ", "))
 	}
@@ -315,6 +373,9 @@ func renderApp(app, domain string) (renderedApp, error) {
 	content, err = injectEnv(content, app, meta, cfg)
 	if err != nil {
 		return renderedApp{}, fmt.Errorf("applying custom env: %w", err)
+	}
+	if err := validateRenderedCompose(content, app, port, meta, cfg); err != nil {
+		return renderedApp{}, err
 	}
 
 	hostNetwork := composeUsesHostNetwork(content)
@@ -347,11 +408,53 @@ func renderApp(app, domain string) (renderedApp, error) {
 	}, nil
 }
 
+// ensureNoVolumeCollision rejects a rendered compose whose top-level volumes
+// collide with another installed app or the Caddy volumes. It catches stores
+// generated outside the catalog validator.
+func ensureNoVolumeCollision(app, content string) error {
+	names, err := composeVolumeNames(content)
+	if err != nil {
+		return fmt.Errorf("reading compose volumes: %w", err)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	owners := map[string]string{
+		caddyDataVolume: caddyComposeName,
+		caddyCfgVolume:  caddyComposeName,
+	}
+	installed, err := InstalledAppNames()
+	if err != nil {
+		return err
+	}
+	for other := range installed {
+		if other == app {
+			continue
+		}
+		otherNames, err := appVolumeNames(other)
+		if err != nil {
+			return fmt.Errorf("reading volumes for %s: %w", other, err)
+		}
+		for _, name := range otherNames {
+			owners[name] = other
+		}
+	}
+	for _, name := range names {
+		if owner := owners[name]; owner != "" {
+			return fmt.Errorf("volume %s is already owned by %s", name, owner)
+		}
+	}
+	return nil
+}
+
 // registerApp writes the rendered compose, the proxy route and the systemd
 // units, in that order, and records the units once they are live. A failure
 // removes the route and units it created, and for a fresh install first detaches
 // services and removes the app network. The caller holds the lock.
 func registerApp(ctx context.Context, app string, rendered renderedApp) (err error) {
+	if err := ensureNoVolumeCollision(app, rendered.content); err != nil {
+		return err
+	}
 	storeDir, err := GetStoreDir()
 	if err != nil {
 		return err

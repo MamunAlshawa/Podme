@@ -17,6 +17,7 @@ func init() {
 	installCmd.Flags().StringArrayVar(&installMounts, "mount", nil, "Bind a host folder: /host/folder when the app declares one, else /host/folder:/container/folder[:ro] (repeatable, replaces saved mounts)")
 	installCmd.Flags().BoolVar(&installClearMounts, "clear-mounts", false, "Remove all saved host folders for the app")
 	installCmd.Flags().StringArrayVar(&installEnv, "env", nil, "Set an app env var: KEY=value (repeatable)")
+	installCmd.Flags().StringVar(&installEnvFile, "env-file", "", "Read app env KEY=value lines from a file")
 	rootCmd.AddCommand(installCmd)
 
 	setupCmd.Flags().StringVar(&setupDomain, "domain", "", "Domain to use for installed apps (saved to config)")
@@ -41,7 +42,7 @@ func init() {
 	reportCmd.Flags().IntVar(&reportLines, "lines", 200, "Number of recent log lines to include (0 disables)")
 	reportCmd.Flags().StringVar(&reportOut, "out", "", "Write the report to this file instead of stdout")
 	rootCmd.AddCommand(reportCmd)
-	serveCmd.Flags().StringVar(&serveAddr, "addr", web.DefaultAddr, "Address to listen on (loopback recommended)")
+	serveCmd.Flags().StringVar(&serveAddr, "addr", web.DefaultAddr, "HTTPS address to listen on (loopback recommended)")
 	upgradeCmd.Flags().BoolVar(&upgradeCheck, "check", false, "Only report whether a newer release exists")
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(upgradeCmd)
@@ -73,7 +74,9 @@ func init() {
 	configCmd.AddCommand(setEnvCmd)
 	configCmd.AddCommand(removeEnvCmd)
 	configCmd.AddCommand(setPasswordCmd)
+	configCmd.AddCommand(changePasswordCmd)
 	setEnvCmd.Flags().StringArrayVar(&setEnvSpecs, "env", nil, "Set an env var: KEY=value (repeatable)")
+	setEnvCmd.Flags().StringVar(&setEnvFile, "env-file", "", "Read env KEY=value lines from a file")
 	configCmd.AddCommand(showTLSCmd)
 	rootCmd.AddCommand(configCmd)
 

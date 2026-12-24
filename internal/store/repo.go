@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MamunAlshawa/PodmeCli/internal/dbservice"
+	"github.com/MamunAlshawa/PodmeCli/internal/storegen"
 	"github.com/Masterminds/semver/v3"
 )
 
@@ -36,12 +38,19 @@ type EnvFieldDecl struct {
 	Default     string `json:"Default,omitempty"`
 }
 
+// HelperMeta records one internal helper container declared by the manifest.
+type HelperMeta struct {
+	Name  string `json:"Name"`
+	Image string `json:"Image"`
+}
+
 type AppMeta struct {
 	Name        string `json:"Name"`
 	Description string `json:"Description"`
 	AppNotes    string `json:"AppNotes"`
 	Version     string `json:"Version"`
 	Port        string `json:"Port"`
+	UpstreamTag string `json:"UpstreamTag"`
 	// NoRoute marks a service that has no web UI, such as a database: the port
 	// is published but no proxy site is generated.
 	NoRoute bool `json:"NoRoute"`
@@ -52,10 +61,14 @@ type AppMeta struct {
 	// PostgresExtensions are installed into the app's database by the shared
 	// postgres provisioner as the postgres superuser.
 	PostgresExtensions []string `json:"PostgresExtensions,omitempty"`
+	// Meilisearch declares the indexes/actions allowed on the app's per-app key.
+	Meilisearch *dbservice.MeilisearchScope `json:"Meilisearch,omitempty"`
 	// CustomEnv allows extra user-added plain environment variables.
 	CustomEnv bool `json:"CustomEnv,omitempty"`
 	// Env holds the ${VAR} values and @ tokens resolved at install.
 	Env map[string]string `json:"Env,omitempty"`
+	// Helpers are the internal helper containers the compose file may define.
+	Helpers []HelperMeta `json:"Helpers,omitempty"`
 }
 
 func RefreshStore(ctx context.Context) error {
@@ -81,6 +94,10 @@ func RefreshStore(ctx context.Context) error {
 	if err := cloneStore(ctx, tempDir); err != nil {
 		removeDirWarn(tempDir, "failed to clean up temp directory")
 		return err
+	}
+	if err := storegen.ValidateStore(tempDir); err != nil {
+		removeDirWarn(tempDir, "failed to clean up temp directory")
+		return fmt.Errorf("validating the refreshed store: %w", err)
 	}
 
 	unlock, err := lockStore()

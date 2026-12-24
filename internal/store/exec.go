@@ -9,10 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MamunAlshawa/PodmeCli/internal/redact"
 )
 
 type commandOptions struct {
@@ -142,23 +143,10 @@ func redactArgs(args, secrets []string) []string {
 	return out
 }
 
-// redactText removes known secret values from diagnostics before they reach
-// errors, CLI output, or logs.
+// redactText removes known secret values and credential patterns from
+// diagnostics before they reach errors, CLI output, or logs.
 func redactText(text string, secrets []string) string {
-	if text == "" || len(secrets) == 0 {
-		return text
-	}
-	ordered := append([]string(nil), secrets...)
-	slices.SortFunc(ordered, func(a, b string) int {
-		return len(b) - len(a)
-	})
-	for _, secret := range ordered {
-		if secret == "" {
-			continue
-		}
-		text = strings.ReplaceAll(text, secret, "[REDACTED]")
-	}
-	return text
+	return redact.Text(text, secrets)
 }
 
 func runTo(ctx context.Context, timeout time.Duration, stdout, stderr io.Writer, args ...string) error {

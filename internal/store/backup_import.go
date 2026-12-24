@@ -38,6 +38,7 @@ type RollbackLeftover struct {
 }
 
 type backupConfigWrite struct {
+	app  string
 	path string
 	data []byte
 }
@@ -46,6 +47,35 @@ type backupPlan struct {
 	apps    []string
 	config  []backupConfigWrite
 	volumes []string
+}
+
+type archiveBudget struct {
+	entries       int
+	volumeEntries int
+	expanded      int64
+}
+
+func (b *archiveBudget) addOuter(hdr *tar.Header) error {
+	if hdr.Size < 0 {
+		return fmt.Errorf("invalid archive entry size for %q", hdr.Name)
+	}
+	b.entries++
+	if b.entries > maxArchiveEntries {
+		return fmt.Errorf("archive contains more than %d entries", maxArchiveEntries)
+	}
+	if hdr.Size > maxTotalExpandedSize-b.expanded {
+		return fmt.Errorf("archive expands beyond the %d byte limit", int64(maxTotalExpandedSize))
+	}
+	b.expanded += hdr.Size
+	return nil
+}
+
+func (b *archiveBudget) addVolumeEntry() error {
+	b.volumeEntries++
+	if b.volumeEntries > maxVolumeTarEntries {
+		return fmt.Errorf("archive contains more than %d volume entries", maxVolumeTarEntries)
+	}
+	return nil
 }
 
 type importJournal struct {
@@ -87,6 +117,9 @@ func BackupImport(ctx context.Context, src string) (BackupResult, error) {
 
 	plan, err := inspectBackupArchive(ctx, src)
 	if err != nil {
+		return result, err
+	}
+	if err := validateValkeyAllocations(plan); err != nil {
 		return result, err
 	}
 
@@ -140,10 +173,63 @@ func BackupImport(ctx context.Context, src string) (BackupResult, error) {
 // inspectBackupArchive validates the entire archive without touching config,
 // Volumes, apps, or Podman. It consumes the zstd stream through EOF so a
 // checksum error is detected here rather than during commit.
+func validateValkeyAllocations(plan backupPlan) error {
+	envs := map[string]map[string]string{}
+	root, err := configRoot()
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "apps"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		app := strings.TrimSuffix(entry.Name(), ".json")
+		if validateAppName(app) != nil {
+			continue
+		}
+		cfg, err := loadAppConfig(app)
+		if err != nil {
+			return err
+		}
+		envs[app] = cfg.Env
+	}
+	for _, write := range plan.config {
+		if write.app == "" {
+			continue
+		}
+		var cfg appConfigFile
+		if err := json.Unmarshal(write.data, &cfg); err != nil {
+			return fmt.Errorf("restoring %s: %w", write.path, err)
+		}
+		envs[write.app] = cfg.Env
+	}
+	used := map[int]string{}
+	for app, env := range envs {
+		for _, key := range []string{valkeyDBKey, valkeyDB2Key} {
+			if raw := env[key]; raw != "" {
+				id, err := parseValkeyDatabase(app, key, raw)
+				if err != nil {
+					return err
+				}
+				if previous := used[id]; previous != "" {
+					return fmt.Errorf("valkey database %d is assigned to both %s and %s", id, previous, app)
+				}
+				used[id] = app
+			}
+		}
+	}
+	return nil
+}
+
 func inspectBackupArchive(ctx context.Context, src string) (backupPlan, error) {
 	var plan backupPlan
 	seenConfig := false
 	seenVolumes := map[string]bool{}
+	budget := &archiveBudget{}
 	err := walkBackupArchive(ctx, src, func(hdr *tar.Header, r io.Reader) error {
 		if hdr.Name == "" || hdr.Name != path.Base(hdr.Name) {
 			return fmt.Errorf("invalid archive entry: path traversal not allowed")
@@ -153,12 +239,15 @@ func inspectBackupArchive(ctx context.Context, src string) (backupPlan, error) {
 			if seenConfig {
 				return fmt.Errorf("archive contains more than one %s", configEntry)
 			}
+			if hdr.Size > maxConfigTarSize {
+				return fmt.Errorf("entry %s exceeds max size", configEntry)
+			}
 			seenConfig = true
 			apps, writes, err := parseConfigArchive(r)
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(io.Discard, r); err != nil {
+			if _, err := io.Copy(io.Discard, io.LimitReader(r, maxConfigTarSize)); err != nil {
 				return fmt.Errorf("reading %s: %w", configEntry, err)
 			}
 			plan.apps = apps
@@ -167,6 +256,9 @@ func inspectBackupArchive(ctx context.Context, src string) (backupPlan, error) {
 			if hdr.Size > maxEntrySize {
 				return fmt.Errorf("entry %s exceeds max size", hdr.Name)
 			}
+			if len(plan.volumes) >= maxImportVolumes {
+				return fmt.Errorf("archive contains more than %d volumes", maxImportVolumes)
+			}
 			volumeName := strings.TrimSuffix(hdr.Name, ".tar")
 			if !validVolumeName.MatchString(volumeName) {
 				return fmt.Errorf("invalid volume name in archive: %s", volumeName)
@@ -174,7 +266,7 @@ func inspectBackupArchive(ctx context.Context, src string) (backupPlan, error) {
 			if seenVolumes[volumeName] {
 				return fmt.Errorf("archive contains duplicate volume %s", volumeName)
 			}
-			if err := validateVolumeTar(r); err != nil {
+			if err := validateVolumeTar(r, budget); err != nil {
 				return fmt.Errorf("invalid volume archive %s: %w", hdr.Name, err)
 			}
 			seenVolumes[volumeName] = true
@@ -205,6 +297,7 @@ func walkBackupArchive(ctx context.Context, src string, fn func(*tar.Header, io.
 
 	cmd := exec.CommandContext(ctx, "zstd", "--decompress", "-c", "-")
 	cmd.Stdin = f
+	cmd.WaitDelay = 5 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("zstd stdout pipe: %w", err)
@@ -218,6 +311,7 @@ func walkBackupArchive(ctx context.Context, src string, fn func(*tar.Header, io.
 		return err
 	}
 
+	budget := &archiveBudget{}
 	tr := tar.NewReader(stdout)
 	for {
 		hdr, err := tr.Next()
@@ -230,14 +324,22 @@ func walkBackupArchive(ctx context.Context, src string, fn func(*tar.Header, io.
 		if hdr.Typeflag != tar.TypeReg {
 			return fail(fmt.Errorf("invalid archive entry %q: only regular files are allowed", hdr.Name))
 		}
+		if err := budget.addOuter(hdr); err != nil {
+			return fail(err)
+		}
 		if err := fn(hdr, tr); err != nil {
 			return fail(err)
 		}
 	}
-	// tar.Reader stops at the end marker; drain tar padding/trailing zstd
-	// output so Wait verifies the checksum without blocking on a full pipe.
-	if _, err := io.Copy(io.Discard, stdout); err != nil {
+	// tar.Reader stops at the end marker; drain the remaining zstd output up
+	// to a small bound so Wait can verify the frame checksum without blocking on
+	// a full pipe or accepting an unbounded trailing payload.
+	drained, err := io.Copy(io.Discard, io.LimitReader(stdout, maxTrailingBytes+1))
+	if err != nil {
 		return fail(fmt.Errorf("reading zstd output: %w", err))
+	}
+	if drained > maxTrailingBytes {
+		return fail(errors.New("zstd stream contains excessive trailing data"))
 	}
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("zstd decompression: %w", err)
@@ -245,7 +347,7 @@ func walkBackupArchive(ctx context.Context, src string, fn func(*tar.Header, io.
 	return nil
 }
 
-func validateVolumeTar(r io.Reader) error {
+func validateVolumeTar(r io.Reader, budget *archiveBudget) error {
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -253,6 +355,9 @@ func validateVolumeTar(r io.Reader) error {
 			break
 		}
 		if err != nil {
+			return err
+		}
+		if err := budget.addVolumeEntry(); err != nil {
 			return err
 		}
 		if hdr.Name == "" {
@@ -272,33 +377,11 @@ func validateVolumeTar(r io.Reader) error {
 }
 
 func parseConfigArchive(r io.Reader) ([]string, []backupConfigWrite, error) {
-	var apps []string
-	var pending []backupConfigWrite
-	seenPaths := map[string]bool{}
+	const maxConfigMembers = 4096
+	members := map[string][]byte{}
 	total := 0
-	readMember := func(hdr *tar.Header, tr io.Reader) ([]byte, error) {
-		if hdr.Size > maxConfigEntrySize {
-			return nil, fmt.Errorf("%s exceeds max size", hdr.Name)
-		}
-		if total+int(hdr.Size) > maxConfigArchiveLen {
-			return nil, fmt.Errorf("saved configuration exceeds max size")
-		}
-		data, err := io.ReadAll(tr)
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", hdr.Name, err)
-		}
-		total += len(data)
-		return data, nil
-	}
-	addWrite := func(target string, data []byte) error {
-		if seenPaths[target] {
-			return fmt.Errorf("duplicate saved configuration file %s", target)
-		}
-		seenPaths[target] = true
-		pending = append(pending, backupConfigWrite{path: target, data: data})
-		return nil
-	}
 	tr := tar.NewReader(r)
+	count := 0
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -307,68 +390,103 @@ func parseConfigArchive(r io.Reader) ([]string, []backupConfigWrite, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("reading the saved configuration: %w", err)
 		}
+		count++
+		if count > maxConfigMembers {
+			return nil, nil, fmt.Errorf("saved configuration has too many members")
+		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		switch {
-		case hdr.Name == installedList:
-			data, err := readMember(hdr, tr)
-			if err != nil {
-				return nil, nil, err
-			}
-			seen := map[string]bool{}
-			for line := range strings.SplitSeq(string(data), "\n") {
-				name := strings.TrimSpace(line)
-				if name == "" {
-					continue
-				}
-				if err := validateAppName(name); err != nil {
-					return nil, nil, fmt.Errorf("invalid app name %q in %s", name, installedList)
-				}
-				if !seen[name] {
-					seen[name] = true
-					apps = append(apps, name)
-				}
-			}
-		case hdr.Name == configFileName:
-			data, err := readMember(hdr, tr)
-			if err != nil {
-				return nil, nil, err
-			}
-			data, err = validateRestoredConfig(data)
-			if err != nil {
-				return nil, nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
-			}
-			target, err := configPath()
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := addWrite(target, data); err != nil {
-				return nil, nil, err
-			}
-		case strings.HasPrefix(hdr.Name, "apps/") && strings.HasSuffix(hdr.Name, ".json"):
-			app := strings.TrimSuffix(strings.TrimPrefix(hdr.Name, "apps/"), ".json")
-			if err := validateAppName(app); err != nil {
-				return nil, nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
-			}
-			data, err := readMember(hdr, tr)
-			if err != nil {
-				return nil, nil, err
-			}
-			data, err = validateRestoredAppConfig(app, data)
-			if err != nil {
-				return nil, nil, fmt.Errorf("restoring %s: %w", hdr.Name, err)
-			}
-			target, err := appConfigPath(app)
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := addWrite(target, data); err != nil {
-				return nil, nil, err
-			}
+		if hdr.Size < 0 || hdr.Size > maxConfigEntrySize {
+			return nil, nil, fmt.Errorf("%s exceeds max size", hdr.Name)
+		}
+		if total+int(hdr.Size) > maxConfigArchiveLen {
+			return nil, nil, fmt.Errorf("saved configuration exceeds max size")
+		}
+		if _, exists := members[hdr.Name]; exists {
+			return nil, nil, fmt.Errorf("duplicate saved configuration file %s", hdr.Name)
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, maxConfigEntrySize+1))
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading %s: %w", hdr.Name, err)
+		}
+		if len(data) > maxConfigEntrySize {
+			return nil, nil, fmt.Errorf("%s exceeds max size", hdr.Name)
+		}
+		total += len(data)
+		members[hdr.Name] = data
+	}
+
+	installedData, ok := members[installedList]
+	if !ok {
+		return nil, nil, fmt.Errorf("saved configuration is missing %s", installedList)
+	}
+	delete(members, installedList)
+	var apps []string
+	installed := map[string]bool{}
+	for line := range strings.SplitSeq(string(installedData), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		if err := validateAppName(name); err != nil {
+			return nil, nil, fmt.Errorf("invalid app name %q in %s", name, installedList)
+		}
+		if !installed[name] {
+			installed[name] = true
+			apps = append(apps, name)
 		}
 	}
 	slices.Sort(apps)
+
+	var pending []backupConfigWrite
+	if data, ok := members[configFileName]; ok {
+		delete(members, configFileName)
+		validated, err := validateRestoredConfig(data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("restoring %s: %w", configFileName, err)
+		}
+		target, err := configPath()
+		if err != nil {
+			return nil, nil, err
+		}
+		pending = append(pending, backupConfigWrite{path: target, data: validated})
+	}
+
+	storeDir, err := GetStoreDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	names := make([]string, 0, len(members))
+	for name := range members {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if !strings.HasPrefix(name, "apps/") || !strings.HasSuffix(name, ".json") {
+			return nil, nil, fmt.Errorf("unexpected saved configuration file %s", name)
+		}
+		app := strings.TrimSuffix(strings.TrimPrefix(name, "apps/"), ".json")
+		if err := validateAppName(app); err != nil {
+			return nil, nil, fmt.Errorf("restoring %s: %w", name, err)
+		}
+		if !installed[app] {
+			return nil, nil, fmt.Errorf("saved config for %s is not listed in %s", app, installedList)
+		}
+		if _, err := os.Stat(filepath.Join(storeDir, app, composeFileName)); err != nil {
+			return nil, nil, fmt.Errorf("restoring %s: app %s is not in the store; run 'podmecli update' first", name, app)
+		}
+		meta := ReadAppMeta(filepath.Join(storeDir, app))
+		validated, err := validateRestoredAppConfig(app, meta, members[name])
+		if err != nil {
+			return nil, nil, fmt.Errorf("restoring %s: %w", name, err)
+		}
+		target, err := appConfigPath(app)
+		if err != nil {
+			return nil, nil, err
+		}
+		pending = append(pending, backupConfigWrite{app: app, path: target, data: validated})
+	}
 	return apps, pending, nil
 }
 
@@ -404,11 +522,14 @@ func stageBackupArchive(ctx context.Context, src string, plan backupPlan, tx *im
 	seenConfig := 0
 	err := walkBackupArchive(ctx, src, func(hdr *tar.Header, r io.Reader) error {
 		if hdr.Name == configEntry {
+			if hdr.Size > maxConfigTarSize {
+				return fmt.Errorf("entry %s exceeds max size", configEntry)
+			}
 			seenConfig++
 			if seenConfig > 1 {
 				return fmt.Errorf("archive changed: duplicate %s", configEntry)
 			}
-			_, err := io.Copy(io.Discard, r)
+			_, err := io.Copy(io.Discard, io.LimitReader(r, maxConfigTarSize))
 			return err
 		}
 		if !strings.HasSuffix(hdr.Name, ".tar") {

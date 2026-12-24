@@ -392,6 +392,14 @@ async function waitForVersion(target: string) {
   const deadline = Date.now() + 30000
   let lastError: any
   while (Date.now() < deadline) {
+    let failure: string | null = null
+    try {
+      const status = await api.podmeUpdateStatus()
+      if (status.state === 'failed') failure = status.message || 'Podme update failed'
+    } catch {
+      // The server is restarting; the health probe below retries.
+    }
+    if (failure) throw new Error(failure)
     try {
       const health = await api.health()
       if (health.version === target) return
@@ -407,17 +415,7 @@ async function waitForVersion(target: string) {
 const upgrade = () =>
   run('upgrade', async () => {
     const target = latest.value
-    let res
-    try {
-      res = await api.upgradePodme()
-    } catch (e) {
-      if (!target) throw e
-      await waitForVersion(target)
-      version.value = target
-      latest.value = ''
-      setTimeout(() => window.location.reload(), 600)
-      return 'Updated to ' + target + '.'
-    }
+    const res = await api.upgradePodme()
     latest.value = ''
     if (!res.updated) return 'Podme is already up to date.'
     const next = res.to ?? target

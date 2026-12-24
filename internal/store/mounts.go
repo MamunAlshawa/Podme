@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/MamunAlshawa/PodmeCli/internal/validate"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -301,15 +302,67 @@ func prepareMounts(app string) ([]Mount, error) {
 	return mounts, nil
 }
 
+// checkMountPaths validates mount paths without touching the host filesystem.
+// Restore preflight uses it before any path is created or mounted, and regular
+// saves run the same rules so imported config cannot smuggle host paths.
+func checkMountPaths(m Mount) error {
+	if err := validate.CheckText("mount source", m.Source, 4096); err != nil {
+		return err
+	}
+	if m.Source == "" || !filepath.IsAbs(m.Source) || filepath.Clean(m.Source) != m.Source {
+		return fmt.Errorf("mount source must be a clean absolute path")
+	}
+	if m.Source == "/" {
+		return errors.New("mount source cannot be /")
+	}
+	if strings.Contains(m.Source, ":") {
+		return errors.New("mount source cannot contain ':'")
+	}
+	if isSensitiveMountSource(m.Source) {
+		return fmt.Errorf("mount source %s is a protected host location", m.Source)
+	}
+	if err := validate.AbsolutePathError("mount target", m.Target); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isSensitiveMountSource(source string) bool {
+	source = filepath.Clean(source)
+	system := []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/run", "/usr", "/bin", "/sbin", "/lib", "/lib64"}
+	for _, prefix := range system {
+		if source == prefix || strings.HasPrefix(source, prefix+"/") {
+			return true
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		home = filepath.Clean(home)
+		if source == home || source == filepath.Dir(home) {
+			return true
+		}
+		for _, rel := range []string{
+			".ssh", ".gnupg", ".config", ".config/containers", ".config/podme",
+			".local/share/containers", ".cache/podme",
+		} {
+			protected := filepath.Join(home, filepath.FromSlash(rel))
+			if source == protected || strings.HasPrefix(source, protected+"/") {
+				return true
+			}
+		}
+	}
+	if root, err := configRoot(); err == nil && (source == root || strings.HasPrefix(source, root+"/")) {
+		return true
+	}
+	if cache, err := getCacheRoot(); err == nil && (source == cache || strings.HasPrefix(source, cache+"/")) {
+		return true
+	}
+	return false
+}
+
 func validateMount(m Mount) error {
-	if m.Source == "" || !filepath.IsAbs(m.Source) {
-		return fmt.Errorf("mount source %q must be an absolute path", m.Source)
-	}
-	if m.Target == "" || !filepath.IsAbs(m.Target) {
-		return fmt.Errorf("mount target %q must be an absolute path", m.Target)
-	}
-	if m.Target == "/" {
-		return errors.New("mount target cannot be /")
+	if err := checkMountPaths(m); err != nil {
+		return err
 	}
 	info, err := os.Stat(m.Source)
 	if err != nil {

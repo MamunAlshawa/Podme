@@ -103,6 +103,9 @@ func InstallCaddy(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Join(dir, caddyAdminDir), dirPerm); err != nil {
 		return fmt.Errorf("failed to create the caddy admin directory: %w", err)
 	}
+	if err := EnsureServeTLS(); err != nil {
+		return fmt.Errorf("preparing the UI backend certificate: %w", err)
+	}
 
 	// Ensure systemd directory exists before podlet writes unit files
 	systemdDir, err := GetSystemdDir()

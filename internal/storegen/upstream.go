@@ -1,10 +1,13 @@
 package storegen
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MamunAlshawa/PodmeCli/internal/ports"
+	inputcheck "github.com/MamunAlshawa/PodmeCli/internal/validate"
 )
 
 const (
@@ -45,17 +49,94 @@ type catalogue struct {
 	} `json:"data"`
 }
 
-func httpGet(url string) ([]byte, error) {
+func httpGet(rawURL string) ([]byte, error) {
 	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := client.Get(rawURL)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", url, resp.Status)
+		return nil, fmt.Errorf("%s: %s", rawURL, resp.Status)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+const maxIconSize = 2 << 20
+
+// httpGetIcon downloads a store logo from a public HTTPS endpoint only. The
+// manifest is untrusted input, so redirects stay on HTTPS and the dialer
+// refuses loopback, private, and link-local targets (SSRF protection).
+func httpGetIcon(rawURL string) ([]byte, error) {
+	if err := inputcheck.CheckText("logo URL", rawURL, 2048); err != nil {
+		return nil, err
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return nil, fmt.Errorf("logo URL must be a public https URL without credentials")
+	}
+	transport := &http.Transport{
+		Proxy:               nil,
+		TLSHandshakeTimeout: 15 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			dialer := &net.Dialer{Timeout: 15 * time.Second}
+			var lastErr error
+			for _, candidate := range ips {
+				ip := candidate.IP
+				if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+					ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+					lastErr = fmt.Errorf("logo host %q resolves to a non-public address", host)
+					continue
+				}
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("logo host %q has no addresses", host)
+			}
+			return nil, lastErr
+		},
+	}
+	client := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many logo redirects")
+			}
+			if req.URL.Scheme != "https" || req.URL.Host == "" {
+				return fmt.Errorf("logo redirect must stay on https")
+			}
+			return inputcheck.CheckText("logo redirect URL", req.URL.String(), 2048)
+		},
+	}
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %s", rawURL, resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxIconSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxIconSize {
+		return nil, fmt.Errorf("logo is larger than %d bytes", maxIconSize)
+	}
+	return data, nil
 }
 
 // NormalizeImage turns any accepted spelling into the store id and the image
@@ -72,6 +153,9 @@ func NormalizeImage(input string) (id, image string, err error) {
 	}
 	if name == "" {
 		return "", "", fmt.Errorf("no image name")
+	}
+	if !inputcheck.SingleLine(name) || strings.Contains(name, "..") || strings.ContainsAny(name, "\\") {
+		return "", "", fmt.Errorf("%q is not a usable image name", input)
 	}
 	id = strings.NewReplacer(".", "-", "_", "-").Replace(strings.ToLower(name))
 	id = strings.Trim(id, "-")

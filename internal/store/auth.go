@@ -19,11 +19,15 @@ import (
 const authFileName = "auth.json"
 
 // SessionTTL is how long a browser stays signed in. Sessions are stateless
-// cookies, so a restart of the server does not sign anyone out.
+// cookies signed with auth.json's secret; a restart does not sign anyone out.
 const SessionTTL = 7 * 24 * time.Hour
 
 // ErrPasswordSet is returned when a password already exists.
 var ErrPasswordSet = errors.New("a password is already set")
+
+// ErrPasswordNotSet is returned when a password change is requested before an
+// initial password exists.
+var ErrPasswordNotSet = errors.New("no web UI password is set")
 
 // ErrWeakPassword is returned for passwords shorter than the minimum.
 var ErrWeakPassword = errors.New("password must be at least 8 characters")
@@ -32,6 +36,9 @@ type authFile struct {
 	Hash string `json:"hash"`
 	// Secret signs session cookies. Rotating it invalidates every session.
 	Secret string `json:"secret"`
+	// SessionVersion is embedded in every session token and incremented on
+	// logout or password rotation, revoking all previously issued cookies.
+	SessionVersion int64 `json:"sessionVersion,omitempty"`
 }
 
 func authPath() (string, error) {
@@ -57,6 +64,26 @@ func loadAuth() (*authFile, error) {
 	return &auth, nil
 }
 
+func saveAuthLocked(auth *authFile) error {
+	path, err := authPath()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(auth, "", "  ") //nolint:gosec // contains the stored hash and random HMAC key, written to 0600
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, filePerm)
+}
+
+func newSessionSecret() (string, error) {
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(secret), nil
+}
+
 // PasswordSet reports whether the user has chosen a password. There is no
 // HTTP first-run setup; the CLI installs or prompts for the initial password.
 func PasswordSet() (bool, error) {
@@ -67,9 +94,8 @@ func PasswordSet() (bool, error) {
 	return auth.Hash != "", nil
 }
 
-// SetPassword stores a bcrypt hash and a fresh session secret. The secret
-// rotation signs out every browser that still holds a cookie. It runs under the
-// store lock and writes via temp+rename, like the config.
+// SetPassword stores the first bcrypt hash and a fresh session secret. It runs
+// under the store lock and writes via temp+rename, like the config.
 func SetPassword(password string) error {
 	if len(password) < 8 {
 		return ErrWeakPassword
@@ -86,26 +112,66 @@ func SetPassword(password string) error {
 	if auth.Hash != "" {
 		return ErrPasswordSet
 	}
-
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
+	secret, err := newSessionSecret()
+	if err != nil {
 		return err
 	}
+	return saveAuthLocked(&authFile{Hash: string(hash), Secret: secret, SessionVersion: 1})
+}
 
-	updated := authFile{Hash: string(hash), Secret: base64.RawURLEncoding.EncodeToString(secret)}
-	data, err := json.MarshalIndent(updated, "", "  ") //nolint:gosec // random HMAC key, written to a 0600 file
+// ChangePassword replaces the stored password, rotates the HMAC secret, and
+// increments the session version so every existing cookie is revoked.
+func ChangePassword(password string) error {
+	if len(password) < 8 {
+		return ErrWeakPassword
+	}
+	unlock, err := lockStore()
 	if err != nil {
 		return err
 	}
-	path, err := authPath()
+	defer unlock()
+	auth, err := loadAuth()
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, filePerm)
+	if auth.Hash == "" {
+		return ErrPasswordNotSet
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	secret, err := newSessionSecret()
+	if err != nil {
+		return err
+	}
+	auth.Hash = string(hash)
+	auth.Secret = secret
+	auth.SessionVersion++
+	return saveAuthLocked(auth)
+}
+
+// RevokeSessions invalidates every issued session cookie by incrementing the
+// session version. It is safe to call when no password is set.
+func RevokeSessions() error {
+	unlock, err := lockStore()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	auth, err := loadAuth()
+	if err != nil {
+		return err
+	}
+	if auth.Hash == "" && auth.Secret == "" {
+		return nil
+	}
+	auth.SessionVersion++
+	return saveAuthLocked(auth)
 }
 
 // CheckPassword compares a candidate against the stored bcrypt hash. A missing
@@ -118,8 +184,9 @@ func CheckPassword(password string) (bool, error) {
 	return bcrypt.CompareHashAndPassword([]byte(auth.Hash), []byte(password)) == nil, nil
 }
 
-// IssueSession returns a cookie value of the form "<expiry>.<signature>". It is
-// verified without server-side state, so sessions survive a restart.
+// IssueSession returns a cookie value of the form
+// "<expiry>:<sessionVersion>.<signature>". It is verified without server-side
+// state, so sessions survive a restart, while the version can revoke them.
 func IssueSession(now time.Time) (string, error) {
 	auth, err := loadAuth()
 	if err != nil {
@@ -128,23 +195,31 @@ func IssueSession(now time.Time) (string, error) {
 	if auth.Secret == "" {
 		return "", errors.New("no password is set")
 	}
-	payload := strconv.FormatInt(now.Add(SessionTTL).Unix(), 10)
+	payload := strconv.FormatInt(now.Add(SessionTTL).Unix(), 10) + ":" + strconv.FormatInt(auth.SessionVersion, 10)
 	return payload + "." + base64.RawURLEncoding.EncodeToString(signSession(auth.Secret, payload)), nil
 }
 
-// SessionValid reports whether token was issued by this installation and has
-// not expired.
+// SessionValid reports whether token was issued by this installation, matches
+// the current session version, and has not expired.
 func SessionValid(token string, now time.Time) bool {
 	payload, encoded, ok := strings.Cut(token, ".")
 	if !ok {
 		return false
 	}
-	expiry, err := strconv.ParseInt(payload, 10, 64)
+	expiryRaw, versionRaw, ok := strings.Cut(payload, ":")
+	if !ok || strings.Contains(versionRaw, ":") {
+		return false
+	}
+	expiry, err := strconv.ParseInt(expiryRaw, 10, 64)
 	if err != nil || now.Unix() >= expiry {
 		return false
 	}
+	version, err := strconv.ParseInt(versionRaw, 10, 64)
+	if err != nil || version < 0 {
+		return false
+	}
 	auth, err := loadAuth()
-	if err != nil || auth.Secret == "" {
+	if err != nil || auth.Secret == "" || auth.SessionVersion != version {
 		return false
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(encoded)

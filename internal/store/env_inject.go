@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/MamunAlshawa/PodmeCli/internal/validate"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -24,6 +25,12 @@ func injectEnv(content, app string, meta AppMeta, cfg appConfigFile) (string, er
 		}
 		if _, managed := meta.Env[key]; managed {
 			continue
+		}
+		if !validate.EnvKey(key) {
+			return "", fmt.Errorf("custom env key %q is not valid", key)
+		}
+		if err := validate.EnvValue(value); err != nil {
+			return "", fmt.Errorf("custom env %s: %w", key, err)
 		}
 		custom[key] = value
 	}
