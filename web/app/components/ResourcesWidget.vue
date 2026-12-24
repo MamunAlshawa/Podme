@@ -41,13 +41,13 @@
       <div>
         <div class="flex items-center justify-between gap-2">
           <span class="flex items-center gap-1.5 text-xs text-muted">
-            <UIcon name="i-lucide-memory-stick" class="size-4 text-primary" />
+            <UIcon name="i-lucide-memory-stick" class="size-4 text-secondary" />
             Memory
           </span>
           <span class="text-lg font-semibold tabular-nums">{{ percent(snapshot?.memory.percent) }}</span>
         </div>
         <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
-          <div class="h-full rounded-full bg-primary" :style="{ width: width(snapshot?.memory.percent) }" />
+          <div class="h-full rounded-full bg-secondary" :style="{ width: width(snapshot?.memory.percent) }" />
         </div>
         <p class="mt-1.5 text-xs text-muted">{{ usedTotal(snapshot?.memory) }}</p>
       </div>
@@ -55,13 +55,13 @@
       <div>
         <div class="flex items-center justify-between gap-2">
           <span class="flex items-center gap-1.5 text-xs text-muted">
-            <UIcon name="i-lucide-hard-drive" class="size-4 text-primary" />
+            <UIcon name="i-lucide-hard-drive" class="size-4 text-warning" />
             Disk
           </span>
           <span class="text-lg font-semibold tabular-nums">{{ percent(snapshot?.disk.percent) }}</span>
         </div>
         <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
-          <div class="h-full rounded-full bg-primary" :style="{ width: width(snapshot?.disk.percent) }" />
+          <div class="h-full rounded-full bg-accent" :style="{ width: width(snapshot?.disk.percent) }" />
         </div>
         <p class="mt-1.5 text-xs text-muted">{{ usedTotal(snapshot?.disk) }} on /</p>
       </div>

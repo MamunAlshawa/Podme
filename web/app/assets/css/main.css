@@ -1,3 +1,134 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 @import "@nuxt/ui";
+
+@theme static {
+  /* Brand blue: #4a90e2 is the 500 shade; darker/lighter steps carry text and controls. */
+  --color-brand-50: #f0f7ff;
+  --color-brand-100: #dceeff;
+  --color-brand-200: #bfe0ff;
+  --color-brand-300: #94caff;
+  --color-brand-400: #6baef4;
+  --color-brand-500: #4a90e2;
+  --color-brand-600: #3579ce;
+  --color-brand-700: #2b6cb0;
+  --color-brand-800: #24568c;
+  --color-brand-900: #1b3f69;
+  --color-brand-950: #112a48;
+
+  /* Secondary teal: #26b5a4 is the 500 shade. */
+  --color-sea-50: #ecfbf8;
+  --color-sea-100: #d0f5ef;
+  --color-sea-200: #a4eadf;
+  --color-sea-300: #70d8ca;
+  --color-sea-400: #41c4b5;
+  --color-sea-500: #26b5a4;
+  --color-sea-600: #1a9688;
+  --color-sea-700: #147a70;
+  --color-sea-800: #125e56;
+  --color-sea-900: #104a45;
+  --color-sea-950: #082a27;
+
+  /* Warm accent: #ffac66 is the 500 shade. */
+  --color-warm-50: #fff7ef;
+  --color-warm-100: #ffebd9;
+  --color-warm-200: #ffd7b5;
+  --color-warm-300: #ffc28c;
+  --color-warm-400: #ffb678;
+  --color-warm-500: #ffac66;
+  --color-warm-600: #e88b3e;
+  --color-warm-700: #a55a12;
+  --color-warm-800: #7f4410;
+  --color-warm-900: #5c320d;
+  --color-warm-950: #321b08;
+
+  /* Navy navy neutrals built around text #203653 and background #eaf4ff. */
+  --color-navy-50: #f4f9ff;
+  --color-navy-100: #eaf4ff;
+  --color-navy-200: #c9dcf2;
+  --color-navy-300: #aac9e6;
+  --color-navy-400: #7d9bbd;
+  --color-navy-500: #58718f;
+  --color-navy-600: #3a5271;
+  --color-navy-700: #203653;
+  --color-navy-800: #182a42;
+  --color-navy-900: #0f1c2e;
+  --color-navy-950: #091321;
+}
+
+@theme inline {
+  --color-canvas: var(--ui-canvas);
+  --color-accent: var(--ui-accent);
+}
+
+@layer base {
+  body {
+    background-color: var(--ui-canvas);
+    color: var(--ui-text);
+  }
+}
+
+:root,
+.light {
+  --ui-canvas: #eaf4ff;
+  --ui-accent: #ffac66;
+  --ui-bg: #ffffff;
+  --ui-bg-muted: #f4f9ff;
+  --ui-bg-elevated: #e7f2ff;
+  --ui-bg-accented: #dceeff;
+  --ui-bg-inverted: #203653;
+  --ui-text: #203653;
+  --ui-text-dimmed: #7d93ae;
+  --ui-text-muted: #58718f;
+  --ui-text-toned: #3a5271;
+  --ui-text-highlighted: #13263d;
+  --ui-text-inverted: #ffffff;
+  --ui-border: #c9dcf2;
+  --ui-border-muted: #dcebfa;
+  --ui-border-accented: #aac9e6;
+  --ui-border-inverted: #203653;
+  --ui-primary: var(--ui-color-primary-700);
+  --ui-secondary: var(--ui-color-secondary-700);
+  --ui-info: var(--ui-color-info-700);
+  --ui-success: var(--ui-color-success-700);
+  --ui-warning: var(--ui-color-warning-700);
+  --ui-error: var(--color-red-700);
+  --ui-chart-1: var(--ui-color-primary-500);
+  --ui-chart-2: var(--ui-color-secondary-500);
+  --ui-chart-3: var(--ui-color-warning-500);
+  --ui-chart-4: var(--ui-color-primary-700);
+  --ui-chart-5: var(--ui-color-secondary-700);
+  --ui-chart-6: var(--ui-color-warning-700);
+}
+
+.dark {
+  --ui-canvas: #0f1c2e;
+  --ui-accent: #ffbe85;
+  --ui-bg: #15263c;
+  --ui-bg-muted: #122234;
+  --ui-bg-elevated: #1c314b;
+  --ui-bg-accented: #274566;
+  --ui-bg-inverted: #eaf4ff;
+  --ui-text: #eaf4ff;
+  --ui-text-dimmed: #6f89a6;
+  --ui-text-muted: #9fb7d1;
+  --ui-text-toned: #c9dcf2;
+  --ui-text-highlighted: #ffffff;
+  --ui-text-inverted: #0f1c2e;
+  --ui-border: #2c4868;
+  --ui-border-muted: #223b58;
+  --ui-border-accented: #3b5d82;
+  --ui-border-inverted: #eaf4ff;
+  --ui-primary: var(--ui-color-primary-400);
+  --ui-secondary: var(--ui-color-secondary-400);
+  --ui-info: var(--ui-color-info-400);
+  --ui-success: var(--ui-color-success-400);
+  --ui-warning: var(--ui-color-warning-400);
+  --ui-error: var(--color-red-400);
+  --ui-chart-1: var(--ui-color-primary-400);
+  --ui-chart-2: var(--ui-color-secondary-400);
+  --ui-chart-3: var(--ui-color-warning-400);
+  --ui-chart-4: var(--ui-color-primary-300);
+  --ui-chart-5: var(--ui-color-secondary-300);
+  --ui-chart-6: var(--ui-color-warning-300);
+}

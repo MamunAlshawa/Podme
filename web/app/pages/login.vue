@@ -1,5 +1,5 @@
 <template>
-  <div class="flex min-h-screen items-center justify-center bg-default p-4">
+  <div class="flex min-h-screen items-center justify-center bg-canvas p-4">
     <UCard class="w-full max-w-sm">
       <template #header>
         <div class="flex items-center gap-2">

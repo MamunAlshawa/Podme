@@ -1,5 +1,5 @@
 <template>
-  <div class="min-h-screen bg-default">
+  <div class="min-h-screen bg-canvas">
     <header class="border-b border-default">
       <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-4 py-3">
         <div class="flex items-center gap-2">

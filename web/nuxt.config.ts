@@ -17,7 +17,11 @@ export default defineNuxtConfig({
     head: {
       title: 'PodmeCli',
       link: [{ rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
-      meta: [{ name: 'viewport', content: 'width=device-width, initial-scale=1' }],
+      meta: [
+        { name: 'viewport', content: 'width=device-width, initial-scale=1' },
+        { name: 'theme-color', content: '#eaf4ff', media: '(prefers-color-scheme: light)' },
+        { name: 'theme-color', content: '#0f1c2e', media: '(prefers-color-scheme: dark)' },
+      ],
     },
   },
   // `nuxt dev` proxies the API to the Go server so the browser stays same-origin.
