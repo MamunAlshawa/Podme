@@ -58,13 +58,14 @@ func composeUsesHostNetwork(content string) bool {
 	return false
 }
 
-// envKeys lists the ${VAR} names a compose file needs, ignoring DOMAIN, which
-// comes from the configured domain instead of podme-app.json Env.
-func envKeys(content string) []string {
+// envKeys lists the ${VAR} names a compose file needs. DOMAIN normally comes
+// from the configured domain instead of podme-app.json Env; pass includeDomain
+// when the manifest defines its own DOMAIN value.
+func envKeys(content string, includeDomain bool) []string {
 	var keys []string
 	for _, match := range envPlaceholder.FindAllStringSubmatch(content, -1) {
 		key := match[1]
-		if key == "DOMAIN" || slices.Contains(keys, key) {
+		if (key == "DOMAIN" && !includeDomain) || slices.Contains(keys, key) {
 			continue
 		}
 		keys = append(keys, key)

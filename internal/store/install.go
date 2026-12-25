@@ -299,7 +299,8 @@ func renderApp(app, domain string) (renderedApp, error) {
 	// one pass, so a value containing "${OTHER}" cannot trigger a second
 	// substitution. Every resolved value is re-checked for control and Unicode
 	// line separators before it can reach YAML.
-	keys := envKeys(content)
+	_, hasDomainEnv := meta.Env["DOMAIN"]
+	keys := envKeys(content, hasDomainEnv)
 	values := make(map[string]string, len(keys)+1)
 	if len(keys) > 0 {
 		if len(meta.Env) == 0 {
@@ -339,7 +340,9 @@ func renderApp(app, domain string) (renderedApp, error) {
 		}
 		slog.Debug("env substitutions applied", slog.Int("count", len(keys)), slog.String("app", app))
 	}
-	values["DOMAIN"] = domain
+	if _, ok := values["DOMAIN"]; !ok {
+		values["DOMAIN"] = domain
+	}
 	content, err = substituteCompose(content, values)
 	if err != nil {
 		return renderedApp{}, err

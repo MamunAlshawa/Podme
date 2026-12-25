@@ -280,8 +280,11 @@ func fetchWebPort(image string) (int, error) {
 		}
 	}
 	if index < 0 {
+		// The descriptor is sometimes generic ("map the container's port"), so
+		// fall back to a standard web port inside the container even when the
+		// documented host example port differs.
 		for i, match := range matches {
-			if match[1] == match[2] && slices.Contains(webPorts, match[1]) {
+			if slices.Contains(webPorts, match[2]) {
 				index = i
 				break
 			}
