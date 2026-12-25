@@ -29,7 +29,12 @@
 
           <template v-if="tls === 'acme'">
             <UFormField label="ACME email">
-              <UInput v-model="email" placeholder="you@example.com" class="w-full" :disabled="busy" />
+              <UInput
+                v-model="email"
+                placeholder="you@example.com"
+                class="w-full"
+                :disabled="busy"
+              />
             </UFormField>
             <UCheckbox
               v-model="acmeStaging"
@@ -57,8 +62,8 @@
             <USelect v-model="bind" :items="bindOptions" class="w-full" :disabled="busy" />
           </UFormField>
           <p class="text-xs text-muted">
-            127.0.0.1 keeps the proxy private behind your own front proxy. 0.0.0.0 lets requests from
-            the network reach caddy directly.
+            127.0.0.1 keeps the proxy private behind your own front proxy. 0.0.0.0 lets requests
+            from the network reach caddy directly.
           </p>
 
           <UButton
@@ -100,7 +105,9 @@
 
         <section class="space-y-3">
           <h3 class="text-sm font-semibold">Store</h3>
-          <p class="text-xs text-muted">Refresh the app store and check installed apps for updates.</p>
+          <p class="text-xs text-muted">
+            Refresh the app store and check installed apps for updates.
+          </p>
           <UButton
             icon="i-lucide-refresh-cw"
             label="Refresh & check"
@@ -429,7 +436,11 @@ const leftoverWarning = (items: { volume: string; destination?: string }[] | nul
   if (!items?.length) return ''
   return (
     ' Leftover rollback volumes were kept: ' +
-    items.map((item) => (item.destination ? item.volume + ' (old ' + item.destination + ')' : item.volume)).join(', ') +
+    items
+      .map((item) =>
+        item.destination ? item.volume + ' (old ' + item.destination + ')' : item.volume,
+      )
+      .join(', ') +
     '.'
   )
 }

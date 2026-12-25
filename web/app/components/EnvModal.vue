@@ -13,7 +13,8 @@
     </template>
 
     <template #description>
-      Edit optional and custom environment settings. Managed secrets and generated values are automatic.
+      Edit optional and custom environment settings. Managed secrets and generated values are
+      automatic.
     </template>
 
     <template #body>
@@ -39,12 +40,7 @@
           :disabled="saving"
           @click="emit('update:open', false)"
         />
-        <UButton
-          label="Save & apply"
-          :loading="saving"
-          :disabled="loading"
-          @click="save"
-        />
+        <UButton label="Save & apply" :loading="saving" :disabled="loading" @click="save" />
       </div>
     </template>
   </UModal>

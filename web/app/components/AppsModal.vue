@@ -103,7 +103,10 @@
           </template>
         </UAlert>
 
-        <div v-if="loaded && !apps.length" class="flex flex-col items-center gap-3 py-12 text-center">
+        <div
+          v-if="loaded && !apps.length"
+          class="flex flex-col items-center gap-3 py-12 text-center"
+        >
           <UIcon name="i-lucide-store" class="size-10 text-muted" />
           <p class="text-muted">The store is empty.</p>
           <UButton
@@ -129,7 +132,10 @@
             />
           </div>
 
-          <div v-if="loaded && !filtered.length" class="flex flex-col items-center gap-2 py-10 text-center">
+          <div
+            v-if="loaded && !filtered.length"
+            class="flex flex-col items-center gap-2 py-10 text-center"
+          >
             <UIcon name="i-lucide-search-x" class="size-8 text-muted" />
             <p class="text-sm text-muted">No app matches “{{ query }}”.</p>
             <UButton color="neutral" variant="ghost" size="sm" label="Clear" @click="query = ''" />
@@ -164,7 +170,11 @@
     <template #footer>
       <div v-if="selected" class="flex w-full items-center justify-between gap-3">
         <p class="hidden text-xs text-muted sm:block">
-          {{ missingRequiredMounts ? 'Fill every required folder first.' : 'Install can take a few minutes.' }}
+          {{
+            missingRequiredMounts
+              ? 'Fill every required folder first.'
+              : 'Install can take a few minutes.'
+          }}
         </p>
         <div class="flex w-full justify-end gap-2 sm:w-auto">
           <UButton

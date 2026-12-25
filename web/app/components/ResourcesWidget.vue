@@ -30,10 +30,15 @@
             <UIcon name="i-lucide-cpu" class="size-4 text-primary" />
             CPU
           </span>
-          <span class="text-lg font-semibold tabular-nums">{{ percent(snapshot?.cpuPercent) }}</span>
+          <span class="text-lg font-semibold tabular-nums">{{
+            percent(snapshot?.cpuPercent)
+          }}</span>
         </div>
         <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
-          <div class="h-full rounded-full bg-primary" :style="{ width: width(snapshot?.cpuPercent) }" />
+          <div
+            class="h-full rounded-full bg-primary"
+            :style="{ width: width(snapshot?.cpuPercent) }"
+          />
         </div>
         <p class="mt-1.5 text-xs text-muted">System-wide average</p>
       </div>
@@ -44,10 +49,15 @@
             <UIcon name="i-lucide-memory-stick" class="size-4 text-secondary" />
             Memory
           </span>
-          <span class="text-lg font-semibold tabular-nums">{{ percent(snapshot?.memory.percent) }}</span>
+          <span class="text-lg font-semibold tabular-nums">{{
+            percent(snapshot?.memory.percent)
+          }}</span>
         </div>
         <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
-          <div class="h-full rounded-full bg-secondary" :style="{ width: width(snapshot?.memory.percent) }" />
+          <div
+            class="h-full rounded-full bg-secondary"
+            :style="{ width: width(snapshot?.memory.percent) }"
+          />
         </div>
         <p class="mt-1.5 text-xs text-muted">{{ usedTotal(snapshot?.memory) }}</p>
       </div>
@@ -58,10 +68,15 @@
             <UIcon name="i-lucide-hard-drive" class="size-4 text-warning" />
             Disk
           </span>
-          <span class="text-lg font-semibold tabular-nums">{{ percent(snapshot?.disk.percent) }}</span>
+          <span class="text-lg font-semibold tabular-nums">{{
+            percent(snapshot?.disk.percent)
+          }}</span>
         </div>
         <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
-          <div class="h-full rounded-full bg-accent" :style="{ width: width(snapshot?.disk.percent) }" />
+          <div
+            class="h-full rounded-full bg-accent"
+            :style="{ width: width(snapshot?.disk.percent) }"
+          />
         </div>
         <p class="mt-1.5 text-xs text-muted">{{ usedTotal(snapshot?.disk) }} on /</p>
       </div>
@@ -77,7 +92,9 @@
               <UIcon name="i-lucide-arrow-down" class="size-3" />
               Down
             </p>
-            <p class="text-lg font-semibold tabular-nums">{{ rate(snapshot?.network.rxBytesPerSec) }}</p>
+            <p class="text-lg font-semibold tabular-nums">
+              {{ rate(snapshot?.network.rxBytesPerSec) }}
+            </p>
             <p class="text-xs text-muted">{{ bytes(snapshot?.network.rxTotalBytes) }}</p>
           </div>
           <div>
@@ -85,7 +102,9 @@
               <UIcon name="i-lucide-arrow-up" class="size-3" />
               Up
             </p>
-            <p class="text-lg font-semibold tabular-nums">{{ rate(snapshot?.network.txBytesPerSec) }}</p>
+            <p class="text-lg font-semibold tabular-nums">
+              {{ rate(snapshot?.network.txBytesPerSec) }}
+            </p>
             <p class="text-xs text-muted">{{ bytes(snapshot?.network.txTotalBytes) }}</p>
           </div>
         </div>

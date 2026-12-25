@@ -30,7 +30,9 @@
             size="sm"
             color="neutral"
             variant="ghost"
-            :aria-label="colorMode.value === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
+            :aria-label="
+              colorMode.value === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
+            "
             @click="toggleTheme"
           />
         </div>
@@ -58,7 +60,10 @@
           />
         </div>
 
-        <div v-if="loaded && !apps.length" class="flex flex-col items-center gap-3 py-14 text-center">
+        <div
+          v-if="loaded && !apps.length"
+          class="flex flex-col items-center gap-3 py-14 text-center"
+        >
           <UIcon name="i-lucide-package-open" class="size-10 text-muted" />
           <p class="text-muted">No apps installed.</p>
           <UButton icon="i-lucide-store" label="Browse apps" @click="appsOpen = true" />

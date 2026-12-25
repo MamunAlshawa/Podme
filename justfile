@@ -51,6 +51,12 @@ lint:
     @command -v golangci-lint >/dev/null || { echo "golangci-lint is not installed (see https://golangci-lint.run)"; exit 1; }
     golangci-lint run
 
+fmt-web:
+    cd web && bun run format
+
+check-web:
+    cd web && bun run lint && bun run format:check && bun run typecheck
+
 # Store checkout checked for drift. Point STORE at your clone when it is not a
 # sibling of this repository.
 STORE := "../PodmeStore"

@@ -101,21 +101,34 @@ export interface ResourceSnapshot {
   network: ResourceNetwork
 }
 
+type RequestOptions = {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  body?: Record<string, unknown>
+  headers?: Record<string, string>
+}
+
+type RequestError = {
+  statusCode?: number
+  data?: { error?: string }
+  message?: string
+}
+
 // The server refuses mutating requests without this header, which blocks
 // cross-site form posts against the loopback API.
-async function call<T>(path: string, options: Record<string, any> = {}): Promise<T> {
+async function call<T>(path: string, options: RequestOptions = {}): Promise<T> {
   try {
     return await $fetch<T>(path, {
       ...options,
-      headers: { 'X-Podme-Request': '1', ...(options.headers ?? {}) },
+      headers: { 'X-Podme-Request': '1', ...options.headers },
     })
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const error = err as RequestError | null
     // A dead session (password rotated, cookie expired) sends the user back to
     // the sign-in page. Auth calls report their own failures.
-    if (err?.statusCode === 401 && !path.startsWith('/api/auth/')) {
+    if (error?.statusCode === 401 && !path.startsWith('/api/auth/')) {
       await navigateTo('/login')
     }
-    throw new Error(err?.data?.error || err?.message || 'request failed')
+    throw new Error(error?.data?.error || error?.message || 'request failed', { cause: err })
   }
 }
 
@@ -160,7 +173,8 @@ export function useApi() {
       call<void>(`${app(id)}?all=${all ? 1 : 0}`, { method: 'DELETE' }),
     start: (id: string) => call<AppView>(`${app(id)}/start`, { method: 'POST' }),
     stop: (id: string) => call<AppView>(`${app(id)}/stop`, { method: 'POST' }),
-    domain: () => call<{ domain: string; configured: boolean; scheme: string }>('/api/config/domain'),
+    domain: () =>
+      call<{ domain: string; configured: boolean; scheme: string }>('/api/config/domain'),
     setDomain: (domain: string) =>
       call<{ domain: string }>('/api/config/domain', { method: 'PUT', body: { domain } }),
     timezone: () =>
@@ -172,14 +186,12 @@ export function useApi() {
     tls: () => call<TLSConfig>('/api/config/tls'),
     setTLS: (body: { tls: string; email: string; acmeStaging: boolean }) =>
       call<{ tls: string; scheme: string }>('/api/config/tls', { method: 'PUT', body }),
-    bind: () =>
-      call<{ bind: string; port: number; caddyActive: boolean }>('/api/config/bind'),
+    bind: () => call<{ bind: string; port: number; caddyActive: boolean }>('/api/config/bind'),
     setBind: (bind: string) =>
       call<{ bind: string }>('/api/config/bind', { method: 'PUT', body: { bind } }),
     update: () => call<{ updates: Update[] | null }>('/api/update', { method: 'POST' }),
     checkPodmeUpdate: () => call<PodmeUpdate>('/api/podme/check'),
-    upgradePodme: () =>
-      call<PodmeUpdateResult>('/api/podme/update', { method: 'POST' }),
+    upgradePodme: () => call<PodmeUpdateResult>('/api/podme/update', { method: 'POST' }),
     podmeUpdateStatus: () => call<PodmeUpdateStatus>('/api/podme/update/status'),
     backupExport: (path?: string) =>
       call<{

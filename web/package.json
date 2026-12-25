@@ -5,13 +5,13 @@
   "scripts": {
     "dev": "nuxt dev",
     "build": "nuxt build",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check .",
     "generate": "nuxt generate",
-    "preview": "nuxt preview"
-  },
-  "devDependencies": {
-    "@iconify-json/lucide": "^1.2.169",
-    "@tailwindcss/typography": "^0.5.20",
-    "nuxt": "^4.7.1"
+    "lint": "oxlint --deny-warnings .",
+    "lint:fix": "oxlint --fix .",
+    "preview": "nuxt preview",
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
     "@nuxt/ui": "^4.13.3",
@@ -19,9 +19,17 @@
     "marked": "^18.4.4",
     "tailwindcss": "^4.3.5"
   },
+  "devDependencies": {
+    "@iconify-json/lucide": "^1.2.169",
+    "@tailwindcss/typography": "^0.5.20",
+    "nuxt": "^4.7.1",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "tsrs": "^7.1.0"
+  },
   "overrides": {
-    "tar": "^8.2.0",
     "minimatch": "^11.0.22",
-    "postcss-selector-parser": "^6.1.6"
+    "postcss-selector-parser": "^6.1.6",
+    "tar": "^8.2.0"
   }
 }

@@ -1,5 +1,10 @@
 <template>
-  <UModal :open="open" @update:open="emit('update:open', $event)" :ui="{ content: 'sm:max-w-lg' }" scrollable>
+  <UModal
+    :open="open"
+    @update:open="emit('update:open', $event)"
+    :ui="{ content: 'sm:max-w-lg' }"
+    scrollable
+  >
     <template #title>
       <span class="flex items-center gap-2">
         <AppIcon v-if="app" :id="app.id" size="size-8" />
@@ -13,11 +18,16 @@
       </div>
 
       <p v-if="loading" class="text-sm text-muted">Loading…</p>
-      <p v-else-if="!rows.length" class="text-sm text-muted">No generated credentials for this app.</p>
+      <p v-else-if="!rows.length" class="text-sm text-muted">
+        No generated credentials for this app.
+      </p>
       <div v-else class="space-y-2">
         <div v-for="row in rows" :key="row.key" class="flex items-center gap-2">
           <code class="shrink-0 font-mono text-xs text-muted">{{ row.key }}</code>
-          <code class="min-w-0 flex-1 overflow-x-auto rounded bg-elevated px-2 py-1 font-mono text-xs">{{ row.value }}</code>
+          <code
+            class="min-w-0 flex-1 overflow-x-auto rounded bg-elevated px-2 py-1 font-mono text-xs"
+            >{{ row.value }}</code
+          >
           <UButton
             icon="i-lucide-copy"
             size="xs"
